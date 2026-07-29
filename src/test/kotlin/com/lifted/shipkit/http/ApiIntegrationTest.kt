@@ -35,6 +35,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.IOException
@@ -56,6 +57,23 @@ import javax.crypto.spec.SecretKeySpec
 class ApiIntegrationTest {
     private val jsonMedia = "application/json".toMediaType()
     private val ok = OkHttpClient()
+
+    /**
+     * For asserting on a redirect itself. The default client follows redirects,
+     * which would chase the 3-D Secure return leg's `Location` out to the
+     * configured base URL and report that hop's result instead of the `302`.
+     */
+    private val okNoRedirect = OkHttpClient.Builder().followRedirects(false).build()
+
+    private fun getNoRedirect(
+        origin: String,
+        path: String,
+        key: String?,
+    ): Response {
+        val b = Request.Builder().url(origin + path).get()
+        if (key != null) b.header("ShipKit-Api-Key", key)
+        return okNoRedirect.newCall(b.build()).execute()
+    }
 
     private fun config(webhookSecret: String? = null) =
         ShipKitConfig(
@@ -160,6 +178,43 @@ class ApiIntegrationTest {
             // A valid key is admitted (this feature is unconfigured -> 503, not 401).
             post(client.origin, "/api/shipment/create", key = w.key).use {
                 assertEquals(503, it.code, "valid key passes the gate")
+            }
+        }
+    }
+
+    /**
+     * The 3-D Secure return leg is driven by the CARDHOLDER'S BROWSER: the
+     * gateway finishes the hosted form and sends the buyer here as a top-level
+     * navigation. A browser redirect cannot attach a `ShipKit-Api-Key` header,
+     * so gating this route made every card payment end on a raw 401 JSON body
+     * instead of back on the merchant's page — observed in production on
+     * 2026-07-28 against live terminal 863129.
+     */
+    @Test
+    fun `the 3-D Secure return leg is reachable by a browser with no api key`() {
+        val w = wire()
+        JavalinTest.test(w.app) { _, client ->
+            getNoRedirect(client.origin, "/api/payment/return/some-session-id", key = null).use {
+                assertNotEquals(401, it.code, "the gateway's browser redirect cannot send a key")
+                assertEquals(302, it.code, "it redirects the cardholder back to the app")
+            }
+            // Realistic shape: the gateway appends its own query string, all of
+            // which the handler ignores.
+            getNoRedirect(
+                client.origin,
+                "/api/payment/return/some-session-id?status=Approved&amount=11.34",
+                key = null,
+            ).use {
+                assertEquals(302, it.code)
+            }
+            // The exemption is scoped: it must not open the rest of the payment
+            // surface, which stays key-gated.
+            get(client.origin, "/api/payment/status/some-session-id", key = null).use {
+                assertEquals(401, it.code, "status polling still requires a key")
+            }
+            // ...nor the bare prefix with no session id.
+            getNoRedirect(client.origin, "/api/payment/return/", key = null).use {
+                assertNotEquals(302, it.code, "the bare prefix is not a payment return")
             }
         }
     }

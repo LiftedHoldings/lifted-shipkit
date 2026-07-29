@@ -33,6 +33,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Every 3-D Secure card payment ended on a raw `401`** (2026-07-28) — the
+  gateway returns the cardholder to `GET /api/payment/return/{sessionId}` as a
+  top-level browser navigation, and a browser redirect cannot carry a
+  `ShipKit-Api-Key` header, but the route sat behind the API-key gate. So the
+  last step of every hosted-form payment showed the buyer
+  `{"success":false,"error":"Missing API key..."}` instead of the merchant's
+  page. Observed in production against live terminal 863129. The route is now
+  exempt, which is safe by construction: the handler authorizes nothing, ignores
+  the entire (attacker-controllable) query string, and redirects to the
+  configured `baseUrl` — a fixed value, so it is not an open redirect. The
+  charge is still only ever confirmed server-side via the still-authenticated
+  `/api/payment/status`. The exemption is scoped to the `{sessionId}` route: the
+  bare prefix and every sibling under `/api/payment/` stay gated, asserted in
+  the test.
 - **The managed script-tag embed could never return rates** (2026-07-28) — the
   documented one-tag integration had no way to declare a ship-from, so every
   snippet-embedded widget sent a shipment with no origin. EasyPost rejected it
