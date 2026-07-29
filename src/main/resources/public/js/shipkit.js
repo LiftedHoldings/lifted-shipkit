@@ -7,17 +7,21 @@
  *
  * Two init modes, one API:
  *   Self-host : ShipKit.init({ mount: '#ship', endpoint: '/api', apiKey: 'pk_live_…' })
- *   Managed   : ShipKit.init({ mount: '#ship', managedKey: 'pk_live_…' })
+ *   Managed   : ShipKit.init({ mount: '#ship', managedKey: 'pk_live_…', from: {…} })
  *
  * Both keys are ShipKit API keys sent in the `ShipKit-Api-Key` request header.
  *
- * Managed via a single <script> tag (example — the SRI hash is illustrative):
- *   <script
- *     src="https://cdn.liftedholdings.com/shipkit.js"
- *     integrity="sha384-PLACEHOLDER_REPLACE_WITH_REAL_HASH_FROM_RELEASE_ASSET"
- *     crossorigin="anonymous"
+ * Managed via a single <script> tag:
+ *   <div id="shipkit"></div>
+ *   <script src="https://shipkit.liftedholdings.com/js/shipkit.js"
  *     data-managed-key="pk_live_xxx"
- *     data-mount="#ship"></script>
+ *     data-endpoint="https://shipkit.liftedholdings.com/api"
+ *     data-from='{"street1":"1 Main St","city":"Austin","state":"TX","zip":"78701","country":"US"}'
+ *     data-mount="#shipkit" defer></script>
+ *
+ * `data-from` is the address you ship FROM. It is required for rating: without
+ * an origin every carrier rejects the shipment and no rates come back. Discrete
+ * `data-from-street1`, `data-from-city`, … attributes work too.
  *
  * Themeable via CSS custom properties (prefix --sk-, mapped to the Lifted blue
  * brand). Accessible by default. The instance returned by `ShipKit.init(...)`
@@ -492,7 +496,14 @@
       }).catch(function (err) {
         setBusy(submit, false, 'Verify & get rates');
         alert.hidden = false;
-        alert.textContent = friendly(err, 'We could not verify that address.');
+        // This catch covers BOTH the verify call and the rating that follows it,
+        // so the fallback has to match the step that actually failed — a rating
+        // failure reported as "we could not verify that address" sends the buyer
+        // to re-type a perfectly good address forever.
+        var fallback = (err && (err.stage === 'rates' || err.stage === 'config'))
+          ? 'We could not get shipping rates for that address.'
+          : 'We could not verify that address.';
+        alert.textContent = friendly(err, fallback);
         self.emit('error', err);
       });
     });
@@ -517,7 +528,11 @@
       to_address: this.state.to,
       parcel: this.state.parcel
     };
-    // Self-host backends may hold the ship-from server-side; only send if given.
+    // The backend has no default origin of its own — it forwards whatever it is
+    // given straight to EasyPost — so a shipment with no `from` here is a
+    // shipment with no origin, and every carrier will refuse to rate it. Sent
+    // only when present so the empty case stays diagnosable below rather than
+    // becoming a blank address EasyPost reports field-by-field.
     if (from) payload.from_address = from;
 
     // POST /api/shipment/create → { id:"shp_…", rates:[…], messages:[…] } (§2).
@@ -531,6 +546,27 @@
         var carrierMsgs = (res.messages || [])
           .map(function (m) { return m && m.message; })
           .filter(Boolean);
+        // The single most common integration mistake: no ship-from was supplied,
+        // so EVERY carrier rejects the shipment for a missing origin. That reads
+        // as a wall of carrier errors; name the actual cause instead, and address
+        // it to the integrator (the buyer can do nothing about it).
+        if (!from && looksLikeMissingOrigin(carrierMsgs)) {
+          if (typeof window !== 'undefined' && window.console) {
+            console.error(
+              '[ShipKit] No ship-from address was configured, so every carrier ' +
+              'declined to rate this shipment. Set it with data-from on the ' +
+              'script tag, e.g. data-from=\'{"street1":"1 Main St","city":' +
+              '"Austin","state":"TX","zip":"78701","country":"US"}\' — or pass ' +
+              '{ from: {…} } to ShipKit.init(). Carrier detail: ' +
+              carrierMsgs.join(' ')
+            );
+          }
+          throw ShipKitError(
+            'Shipping is not finished being set up on this site: no ship-from ' +
+            'address is configured, so no rates can be quoted.',
+            'config', res
+          );
+        }
         throw ShipKitError(
           carrierMsgs.length ? carrierMsgs.join(' ') : 'No rates available for this shipment.',
           'rates', res
@@ -541,6 +577,22 @@
       self.renderRates(warnings);
     });
   };
+
+  /**
+   * True when the carrier rate errors are all "you gave me no origin" — the
+   * signature of a managed embed with no ship-from. Carriers word it differently
+   * ("from_address.zip: field required", "Missing ship from state province
+   * code.", "without a valid origin zip code"), so match on the shared tokens.
+   */
+  function looksLikeMissingOrigin(messages) {
+    if (!messages || !messages.length) return false;
+    return messages.some(function (m) {
+      var s = String(m).toLowerCase();
+      return s.indexOf('from_address') !== -1 ||
+        s.indexOf('ship from') !== -1 ||
+        s.indexOf('origin zip') !== -1;
+    });
+  }
 
   // Normalize the §2 rate shape { id, carrier, service, rate (STRING), currency,
   // delivery_days (nullable int) }. `rate` is parsed as a decimal number for
@@ -919,6 +971,10 @@
     if (!err) return fallback;
     // Show the server message when it's user-safe; otherwise the fallback.
     if (err.stage === 'http' && err.message && err.message.length < 160) return err.message;
+    // 'config' messages are authored here, not echoed from a carrier or gateway,
+    // so they are always safe to show — and they name a setup fault the generic
+    // fallback would otherwise hide behind an unrelated "bad address" message.
+    if (err.stage === 'config' && err.message) return err.message;
     return fallback || err.message || 'Something went wrong.';
   }
 
@@ -961,22 +1017,61 @@
     Error: ShipKitError
   };
 
+  /**
+   * Parse the ship-from address off a script tag. Accepts either a single JSON
+   * object in `data-from` or discrete `data-from-street1`/`data-from-city`/…
+   * attributes, so a merchant can paste one line of JSON or spell the address
+   * out — whichever reads better in their template.
+   *
+   * A managed shipment has no origin unless the merchant supplies one: EasyPost
+   * rejects every carrier with "from_address required" and the buyer sees an
+   * empty rate list. Returning `null` (rather than a partial object) keeps that
+   * case in the hands of [loadRates], which explains it precisely.
+   */
+  function parseTagFrom(tag) {
+    var raw = tag.getAttribute('data-from');
+    if (raw && raw.trim()) {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+        throw new Error('data-from must be a JSON object');
+      } catch (e) {
+        if (typeof window !== 'undefined' && window.console) {
+          console.error('[ShipKit] data-from is not valid JSON — ignoring it:', e.message);
+        }
+      }
+    }
+    // Discrete data-from-* attributes (hyphenated keys map to street1, zip, …).
+    var from = {}, found = false;
+    ['name', 'company', 'street1', 'street2', 'city', 'state', 'zip', 'country', 'phone']
+      .forEach(function (k) {
+        var v = tag.getAttribute('data-from-' + k);
+        if (v && v.trim()) { from[k] = v.trim(); found = true; }
+      });
+    return found ? from : null;
+  }
+
+  /** Build init options from a script tag's data- attributes (single source of truth). */
+  function tagOptions(tag) {
+    return {
+      mount: tag.getAttribute('data-mount'),
+      managedKey: tag.getAttribute('data-managed-key') || undefined,
+      endpoint: tag.getAttribute('data-endpoint') || undefined,
+      apiKey: tag.getAttribute('data-api-key') || undefined,
+      theme: tag.getAttribute('data-theme') || undefined,
+      from: parseTagFrom(tag) || undefined
+    };
+  }
+
   // Auto-init when loaded via a managed <script> tag carrying data- attributes.
   if (typeof document !== 'undefined') {
-    var run = function () {
-      var tag = document.currentScript ||
+    var run = function (tag) {
+      tag = tag || document.currentScript ||
         document.querySelector('script[data-managed-key],script[data-endpoint]');
       if (!tag) return;
-      var mount = tag.getAttribute('data-mount');
-      if (!mount) return; // opt-in: only auto-init when a mount is declared
+      if (!tag.getAttribute('data-mount')) return; // opt-in: only with a mount
       try {
-        ShipKit.init({
-          mount: mount,
-          managedKey: tag.getAttribute('data-managed-key') || undefined,
-          endpoint: tag.getAttribute('data-endpoint') || undefined,
-          apiKey: tag.getAttribute('data-api-key') || undefined,
-          theme: tag.getAttribute('data-theme') || undefined
-        });
+        ShipKit.init(tagOptions(tag));
       } catch (e) {
         if (window.console) console.error('[ShipKit] auto-init failed:', e);
       }
@@ -985,19 +1080,9 @@
     var boot = document.currentScript;
     if (boot && boot.getAttribute('data-mount')) {
       if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', function () {
-          try {
-            ShipKit.init({
-              mount: boot.getAttribute('data-mount'),
-              managedKey: boot.getAttribute('data-managed-key') || undefined,
-              endpoint: boot.getAttribute('data-endpoint') || undefined,
-              apiKey: boot.getAttribute('data-api-key') || undefined,
-              theme: boot.getAttribute('data-theme') || undefined
-            });
-          } catch (e) { if (window.console) console.error('[ShipKit] auto-init failed:', e); }
-        });
+        document.addEventListener('DOMContentLoaded', function () { run(boot); });
       } else {
-        run();
+        run(boot);
       }
     }
   }

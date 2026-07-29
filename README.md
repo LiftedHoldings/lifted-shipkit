@@ -138,17 +138,17 @@ Keys come in two scopes: the browser widget uses a **publishable** `pk_…` key 
 No application, no infra — [create a free account](https://liftedholdings.com/shipkit/start), get your managed key, and add one tag:
 
 ```html
-<div id="ship"></div>
-<script
-  src="https://cdn.liftedholdings.com/shipkit.js"
-  integrity="sha384-REPLACE_WITH_PUBLISHED_SRI_HASH"
-  crossorigin="anonymous"
-  data-managed-key="pk_live_your_publishable_key"></script>
+<div id="shipkit"></div>
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"
+  data-managed-key="pk_live_your_publishable_key"
+  data-endpoint="https://shipkit.liftedholdings.com/api"
+  data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
+  data-mount="#shipkit" defer></script>
 ```
 
 That's the whole integration — the widget routes rates, labels, and 3-D Secure card payment through the managed Lifted endpoint. [Create your free account → get the JS](https://liftedholdings.com/shipkit/start)
 
-> **Placeholders:** the CDN host and the `integrity` hash above are placeholders until the first published release. A browser refuses to run a script whose SRI hash doesn't match, so the tag stays inert until you drop in the real values — get the live host and hash from your managed account or the [releases page](https://github.com/LiftedHoldings/lifted-shipkit/releases). A non-loading tag before then is expected, not a mistake on your end.
+> **`data-from` is the address you ship *from*, and it is required.** Rating a parcel needs an origin: without one every carrier rejects the shipment and the buyer sees no rates. Give it as JSON (above) or as discrete `data-from-street1`, `data-from-city`, `data-from-state`, `data-from-zip`, `data-from-country` attributes. `data-mount` is also required — the widget only auto-initializes when it knows where to render.
 
 > Prefer JavaScript over markup? `ShipKit.init({ mount: '#ship', managedKey: 'pk_live_your_publishable_key' })` does the same thing.
 

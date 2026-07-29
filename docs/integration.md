@@ -21,13 +21,12 @@ There are two ways to run it, one API:
 Drop one tag on the page. The `data-managed-key` attribute auto-initializes the widget.
 
 ```html
-<div id="ship"></div>
-<script
-  src="https://cdn.liftedholdings.com/shipkit.js"
-  integrity="sha384-REPLACE_WITH_PUBLISHED_SRI_HASH"
-  crossorigin="anonymous"
+<div id="shipkit"></div>
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"
   data-managed-key="pk_live_your_publishable_key"
-  data-mount="#ship"></script>
+  data-endpoint="https://shipkit.liftedholdings.com/api"
+  data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
+  data-mount="#shipkit" defer></script>
 ```
 
 The `data-managed-key` is a **publishable** ShipKit `pk_live_…` key Lifted issues — safe to
@@ -35,10 +34,13 @@ embed in page source because the backend confines it to the customer flow. The w
 it as the `ShipKit-Api-Key` header on every call. Never put a **secret** `sk_…` key in the
 browser. See [Authentication](authentication.md).
 
-The `integrity` and `crossorigin` attributes pin the script to a published, verified build —
-copy the exact Subresource Integrity hash for your version from the
-[releases page](https://github.com/LiftedHoldings/lifted-shipkit/releases). Create a free account and
-get a managed key at **[liftedholdings.com/shipkit/start](https://liftedholdings.com/shipkit/start)** — no
+`data-mount` and `data-from` are both required. Auto-init is opt-in on `data-mount` — without
+it the script loads and renders nothing. `data-from` is the address you ship **from**: carriers
+cannot rate a parcel without an origin, so omitting it means every carrier rejects the shipment
+and the buyer sees no rates. Supply it as JSON, or as discrete `data-from-street1`,
+`data-from-city`, `data-from-state`, `data-from-zip`, `data-from-country` attributes.
+
+Create a free account and get a managed key at **[liftedholdings.com/shipkit/start](https://liftedholdings.com/shipkit/start)** — no
 merchant-account application.
 
 ### Self-host (your backend)
@@ -252,7 +254,7 @@ export default function ShipWidget({ managedKey }) {
 
   return (
     <>
-      <Script src="https://cdn.liftedholdings.com/shipkit.js"
+      <Script src="https://shipkit.liftedholdings.com/js/shipkit.js"
               strategy="afterInteractive" onLoad={() => setReady(true)} />
       <div ref={ref} />
     </>

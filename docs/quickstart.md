@@ -149,29 +149,35 @@ No backend, no API keys, no PCI scope. Lifted runs the infrastructure and paymen
 ### 2. Drop in the script
 
 ```html
-<div id="ship"></div>
-<script
-  src="https://cdn.liftedholdings.com/shipkit.js"
-  integrity="sha384-REPLACE_WITH_PUBLISHED_SRI_HASH"
-  crossorigin="anonymous"
-  data-managed-key="pk_live_your_publishable_key"></script>
+<div id="shipkit"></div>
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"
+  data-managed-key="pk_live_your_publishable_key"
+  data-endpoint="https://shipkit.liftedholdings.com/api"
+  data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
+  data-mount="#shipkit" defer></script>
 ```
 
-The `integrity` and `crossorigin` attributes pin the script to a published, verified build. Copy the exact Subresource Integrity hash for your version from the [releases page](https://github.com/LiftedHoldings/lifted-shipkit/releases).
+Three of those attributes are load-bearing:
 
-> **Placeholders:** the CDN host and `integrity` hash above are placeholders until the first published release. A browser will not run a script whose SRI hash doesn't match, so the tag stays inert until you drop in the real host and hash from your managed account. That is expected before launch — not an error on your end.
+| Attribute | Why it is required |
+| --- | --- |
+| `data-mount` | Auto-init is opt-in. With no mount the script loads and does nothing at all. |
+| `data-from` | The address you ship **from**. Carriers cannot rate a parcel without an origin — omit it and every carrier rejects the shipment, so the buyer sees no rates. Discrete `data-from-street1`, `data-from-city`, `data-from-state`, `data-from-zip`, `data-from-country` attributes work too. |
+| `data-endpoint` | Pins the managed backend the key belongs to. |
 
 Prefer to configure in JavaScript instead of markup? The widget is a UMD global — load it with a `<script src>` tag, then call `ShipKit.init`:
 
 ```html
 <div id="ship"></div>
-<script src="https://cdn.liftedholdings.com/shipkit.js"
-        integrity="sha384-REPLACE_WITH_PUBLISHED_SRI_HASH"
-        crossorigin="anonymous"></script>
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"></script>
 <script>
   ShipKit.init({
     mount: '#ship',
     managedKey: 'pk_live_your_publishable_key',   // routes to the managed Lifted endpoint
+    endpoint: 'https://shipkit.liftedholdings.com/api',
+    // Required: the address you ship FROM. No origin, no carrier rates.
+    from: { name: 'Your Store', street1: '410 Terry Ave N', city: 'Seattle',
+            state: 'WA', zip: '98109', country: 'US' },
     onPurchase: label => console.log('label', label),
   });
 </script>
