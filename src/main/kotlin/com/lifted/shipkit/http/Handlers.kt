@@ -71,6 +71,17 @@ class Handlers(
      *    signature (a strictly stronger, origin-bound scheme); EasyPost cannot
      *    send a ShipKit key, so requiring one here would make the webhook
      *    permanently un-callable.
+     *  - `GET /api/payment/return/{sessionId}` — the 3-D Secure return leg. The
+     *    gateway sends the **cardholder's browser** here as a top-level
+     *    navigation once the hosted form is done, and a browser redirect cannot
+     *    carry a `ShipKit-Api-Key` header, so gating it made the buyer land on a
+     *    raw `401` JSON body at the end of every card payment. It is safe to
+     *    expose because it authorizes nothing and reads nothing: it ignores the
+     *    entire query string (which is attacker-controllable) and redirects to
+     *    the configured [ShipKitConfig.baseUrl] — a fixed value, never a
+     *    user-supplied URL, so it is not an open redirect. The charge itself is
+     *    still only ever confirmed server-side via `/api/payment/status`, which
+     *    remains authenticated.
      *
      * The presented key is hashed and looked up in constant time (see
      * [KeyGenerator.verify]); the full key is never logged. On success the key's
@@ -92,6 +103,15 @@ class Handlers(
 
         val path = ctx.path()
         if (path == "/api/health" || path == "/api/webhook/easypost") return
+        // Browser-delivered 3-D Secure return leg — see the doc comment above.
+        // Exact-prefix + non-empty remainder so only the `{sessionId}` route is
+        // opened, never a sibling that merely starts with the same characters.
+        if (ctx.method() == io.javalin.http.HandlerType.GET &&
+            path.startsWith(PAYMENT_RETURN_PREFIX) &&
+            path.length > PAYMENT_RETURN_PREFIX.length
+        ) {
+            return
+        }
 
         // Managed-deployment alternative for the control-plane surface ONLY
         // (the markup write + the /api/config/keys provisioning routes): a
@@ -1937,6 +1957,14 @@ class Handlers(
          * re-download; this is only the charge window.)
          */
         private const val PAYMENT_WINDOW_MINUTES = 30L
+
+        /**
+         * Route prefix of the 3-D Secure return leg, which the gateway drives via
+         * the cardholder's browser and which therefore cannot be API-key gated.
+         * Kept in one place so the auth exemption and the route registration in
+         * `App.kt` (`/api/payment/return/{sessionId}`) cannot drift apart.
+         */
+        const val PAYMENT_RETURN_PREFIX = "/api/payment/return/"
     }
 }
 
