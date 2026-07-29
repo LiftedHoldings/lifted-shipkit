@@ -100,12 +100,12 @@ API keys on your servers, no PCI scope for card data. No application, no infra â
 in one script tag, done.
 
 ```html
-<div id="ship"></div>
-<script
-  src="https://cdn.liftedholdings.com/shipkit.js"
-  integrity="sha384-REPLACE_WITH_PUBLISHED_SRI_HASH"
-  crossorigin="anonymous"
-  data-managed-key="pk_live_your_publishable_key"></script>
+<div id="shipkit"></div>
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"
+  data-managed-key="pk_live_your_publishable_key"
+  data-endpoint="https://shipkit.liftedholdings.com/api"
+  data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
+  data-mount="#shipkit" defer></script>
 ```
 
 **How it's priced â€” we earn on the shipping rate.** There is no per-label fee, no monthly

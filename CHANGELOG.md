@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`data-from` on the managed script tag** (2026-07-28) — the copy-paste
+  snippet can now carry the address you ship **from**, as JSON
+  (`data-from='{"street1":…,"city":…,"state":…,"zip":…,"country":"US"}'`) or as
+  discrete `data-from-street1` / `data-from-city` / `data-from-state` /
+  `data-from-zip` / `data-from-country` attributes. Malformed JSON is reported
+  on the console and ignored rather than thrown, and the discrete attributes
+  still apply. Auto-init previously forwarded only
+  `mount`/`managedKey`/`endpoint`/`apiKey`/`theme`, so a snippet-embedded widget
+  had **no way to declare an origin** — see Fixed.
+
 - **Managed key provisioning** (2026-07-17) — a hosting control plane can now
   mint, list, and revoke tenant API keys remotely instead of requiring an SMS
   admin session: `POST /api/config/keys` (`{label ≤ 120 chars, scope: "pk"|"sk"
@@ -23,6 +33,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The managed script-tag embed could never return rates** (2026-07-28) — the
+  documented one-tag integration had no way to declare a ship-from, so every
+  snippet-embedded widget sent a shipment with no origin. EasyPost rejected it
+  for *every* carrier ("Unable to retrieve USPS rates without a valid origin zip
+  code", "Missing ship from state province code", `from_address.zip: field
+  required`), the rate list came back empty, and the buyer was told **"We could
+  not verify that address"** — sending them to re-type a perfectly valid address
+  indefinitely. Three separate faults, all fixed: auto-init now forwards a
+  ship-from (see Added); the empty-rates path detects a missing origin and says
+  so plainly, logging the actionable fix and the raw carrier detail to the
+  console for the integrator; and the address step's error handler no longer
+  reports *rating* failures as address-verification failures. Regression-covered
+  by a new `tests/e2e/autoinit.spec.js`, which drives the script-tag path with
+  no caller JavaScript — the path the previous suite never exercised, because
+  its harness always passed `from` in code.
+- **Published embed snippets pointed at a host that does not exist** — every
+  README/docs/widget-header example loaded `cdn.liftedholdings.com/shipkit.js`
+  (no DNS) with a literal `sha384-REPLACE_WITH_PUBLISHED_SRI_HASH` integrity
+  attribute, which a browser treats as a hash mismatch and refuses to execute;
+  several also omitted the `data-mount` that auto-init requires. They now show
+  the real, working tag served from `shipkit.liftedholdings.com/js/shipkit.js`.
+  No `integrity` hash is published for it: the managed widget is served from
+  ShipKit's own origin and updated in place on release, so a pinned hash would
+  break every embed on each deploy.
 - **Postgres purchase claim for not-yet-persisted sessions** — the saved-card
   flow claims its idempotency lock before any session row exists; the Postgres
   store's UPDATE-based claim matched zero rows and reported every saved-card
