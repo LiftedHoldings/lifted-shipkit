@@ -29,6 +29,7 @@ widget calls it under a configurable `endpoint` (default `/api`).
 | `POST` | `/api/shipment/smartrates` | Get delivery-date-accurate SmartRates for a shipment. |
 | `POST` | `/api/shipment/buy` | Buy a label directly for a chosen rate (no card step). |
 | `POST` | `/api/payment/session` | Open a Lifted Payments 3-D Secure payment session. |
+| `POST` | `/api/payment/hosted-fields/session` | Open a Hosted Fields 3-D Secure session (opt-in in-page card entry). |
 | `GET` | `/api/payment/status/{sessionId}` | Poll the server-verified payment / 3-D Secure status. |
 | `POST` | `/api/payment/purchase-label/{sessionId}` | Buy the label for an approved session (idempotent). |
 | `POST` | `/api/payment/save-card` | Vault a card on file (frictionless / card-on-file — **account-gated**, secret key only). |
@@ -288,6 +289,66 @@ label.
 The canonical payment URL key is **`form_url`** — the browser mounts the tokenized hosted
 fields and 3-D Secure step there. `amount` is a **string**, server-computed and
 authoritative.
+
+### `POST /api/payment/hosted-fields/session`
+
+The **opt-in** alternative to `POST /api/payment/session`. Instead of a hosted-form URL to
+redirect to, it mints a short-lived **origin-bound** Hosted Fields access token and returns
+the browser SDK's asset URL, so the card fields render in your page as gateway-owned
+cross-origin iframes with forced 3-D Secure.
+
+It exists because the hosted-form rail's forced 3-D Secure fails platform-side at submit and
+never issues the 3-D Secure check.
+
+The session it creates is identical to the hosted-form one — same server-computed amount,
+same `externalId` scheme — so `GET /api/payment/status/{sessionId}` and
+`POST /api/payment/purchase-label/{sessionId}` work against it unchanged, and a label is
+still bought only on `approved` **and** a liability shift.
+
+**An `Origin` header is required.** The SDK refuses a token whose `domain` claim is not
+byte-identical to `window.location.origin`, so the domain comes from the request's `Origin`,
+never from the body. A missing or malformed `Origin` is a `400`; an origin outside
+`SHIPKIT_CORS_ORIGINS` is a `403`. Pin that variable in production — the default `*` allows
+any origin. Reachable with a publishable `pk_…` key and rate-limited like the other paid
+paths.
+
+**Request**
+
+```
+POST /api/payment/hosted-fields/session
+ShipKit-Api-Key: pk_live_...
+Origin: https://shop.example.com
+```
+
+```json
+{
+  "shipment_id": "shp_...",
+  "rate_id": "rate_...",
+  "end_shipper_id": "es_..."
+}
+```
+
+**Response `200`**
+
+```json
+{
+  "session_id": "sess_...",
+  "access_token": "eyJhbGciOi...",
+  "script_url": "https://dashboard.maverickpayments.com/js/HostedFields.js",
+  "external_id": "shipkit-1750000000000-sess_...",
+  "domain": "https://shop.example.com",
+  "amount": "9.22",
+  "subtotal": "8.74",
+  "surcharge": { "enabled": true, "amount": "0.48", "percentage": "3.75", "fixed_cents": 15 },
+  "currency": "USD",
+  "expires_at": "2026-07-12T18:05:00Z"
+}
+```
+
+`access_token` is **single-use** and expires in 30 minutes (the gateway maximum, aligned to
+the session's own charge window) — mint a fresh one per payment. Load `script_url`, then
+hand the SDK the token, the server's `amount` and `external_id`, and five field targets
+named exactly `cardNumber`, `cardExpiration`, `cardCvv`, `cardHolderName` and `submit`.
 
 ### `GET /api/payment/status/{sessionId}`
 

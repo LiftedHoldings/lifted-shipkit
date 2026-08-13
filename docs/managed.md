@@ -93,6 +93,29 @@ Everything else — configuration, callbacks, theming, framework snippets — is
 self-host. See the [integration guide](integration.md). The only difference is `managedKey`
 in place of `endpoint`.
 
+### Optional: in-page Hosted Fields card entry
+
+By default the card step frames a hosted payment page. Add `data-card-entry="hosted-fields"`
+(or `cardEntry: 'hosted-fields'`) to render the card fields **in your page** instead — as
+gateway-owned cross-origin iframes, with the same forced 3-D Secure and the same
+server-verified purchase rule. It exists because the hosted-form rail's forced 3-D Secure
+fails platform-side at submit.
+
+```html
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"
+  data-managed-key="pk_live_your_publishable_key"
+  data-endpoint="https://shipkit.liftedholdings.com/api"
+  data-card-entry="hosted-fields"
+  data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
+  data-mount="#shipkit" defer></script>
+```
+
+Your page must be served over **HTTPS** (the card token is bound to your exact origin), and
+your Content-Security-Policy must allow the gateway host as a `script-src` and `frame-src`.
+If either is missing, the widget falls back to the hosted form on its own — nothing breaks.
+Managed deployments pin the allowed embedding origins per key, so tell Lifted which domains
+you will embed on. Full details: [Card entry: Hosted Fields](integration.md#card-entry-hosted-fields-opt-in).
+
 ## How managed is priced — transparently
 
 Managed makes its margin on a **markup over the carrier's shipping rate** — **no per-label

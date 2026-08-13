@@ -264,6 +264,69 @@ paths:
         "502": { $ref: "#/components/responses/GatewayError" }
         "503": { $ref: "#/components/responses/FeatureUnconfigured" }
 
+  /api/payment/hosted-fields/session:
+    post:
+      tags: [Payment]
+      summary: Open a Hosted Fields 3-D Secure payment session (opt-in card entry).
+      description: |
+        The **opt-in** alternative to `POST /api/payment/session`. Instead of a
+        redirect to a hosted form, the server mints a short-lived, **origin-bound**
+        Hosted Fields access token and returns the browser SDK's asset URL, so the
+        card fields render in-page as gateway-owned iframes with forced 3-D Secure.
+
+        It exists because the hosted-form rail with forced 3-D Secure fails
+        platform-side at submit and never issues the 3-D Secure check.
+
+        Same request shape and the same server-computed amount as
+        `/api/payment/session`: the charge is derived from `rate_id` + markup +
+        surcharge, and any client-sent amount is ignored. The session it creates is
+        identical, so `/api/payment/status/{sessionId}` and
+        `/api/payment/purchase-label/{sessionId}` work against it unchanged, and a
+        label is still bought only on `approved` **and** a liability shift.
+
+        **An `Origin` header is required.** The SDK refuses a token whose `domain`
+        claim is not byte-identical to `window.location.origin`, so the domain is
+        taken from the request's `Origin` — never from the body. A missing or
+        malformed `Origin` is a `400`; an origin outside the deployment's
+        `SHIPKIT_CORS_ORIGINS` allowlist is a `403`.
+      operationId: createHostedFieldsSession
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema: { type: string, examples: ["https://shop.example.com"] }
+          description: |
+            The full browser origin the card fields will be embedded on
+            (`scheme://host[:port]`, no path). Bound into the minted token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentSessionRequest" }
+            example: { shipment_id: "shp_1a2b3c", rate_id: "rate_aaa" }
+      responses:
+        "200":
+          description: The session and the Hosted Fields credentials for the browser.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostedFieldsSessionResponse" }
+              example:
+                session_id: "sess_9f8e7d"
+                access_token: "eyJhbGciOi…"
+                script_url: "https://dashboard.maverickpayments.com/js/HostedFields.js"
+                external_id: "shipkit-1750000000000-sess_9f8e7d"
+                domain: "https://shop.example.com"
+                amount: "9.48"
+                subtotal: "9.48"
+                surcharge: { enabled: false, amount: "0.00", percentage: "3.75", fixed_cents: 15 }
+                currency: "USD"
+                expires_at: "2026-07-12T18:05:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "502": { $ref: "#/components/responses/GatewayError" }
+        "503": { $ref: "#/components/responses/FeatureUnconfigured" }
+
   /api/payment/status/{sessionId}:
     get:
       tags: [Payment]
@@ -1117,6 +1180,23 @@ components:
       properties:
         session_id: { type: string }
         form_url: { type: string, description: "Canonical hosted 3-D Secure form URL." }
+        amount: { type: string, description: "Total charged (subtotal + surcharge); money as a STRING." }
+        subtotal: { type: string, description: "Shipping price (carrier rate + merchant markup)." }
+        surcharge: { $ref: "#/components/schemas/Surcharge" }
+        currency: { type: string }
+        expires_at: { type: string, format: date-time }
+    HostedFieldsSessionResponse:
+      type: object
+      description: |
+        A Hosted Fields payment session. `access_token` is single-use and
+        short-lived (30 minutes, the gateway maximum, aligned to the session's own
+        charge window); mint a fresh one per payment.
+      properties:
+        session_id: { type: string }
+        access_token: { type: string, description: "Short-lived, origin-bound Hosted Fields token." }
+        script_url: { type: string, description: "Absolute URL of the Hosted Fields browser SDK." }
+        external_id: { type: string, description: "Charge reference the browser passes to HostedFields.create." }
+        domain: { type: string, description: "The origin the token is bound to; must equal window.location.origin." }
         amount: { type: string, description: "Total charged (subtotal + surcharge); money as a STRING." }
         subtotal: { type: string, description: "Shipping price (carrier rate + merchant markup)." }
         surcharge: { $ref: "#/components/schemas/Surcharge" }

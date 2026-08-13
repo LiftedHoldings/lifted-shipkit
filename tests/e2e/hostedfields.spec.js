@@ -1,0 +1,189 @@
+// ShipKit widget — Hosted Fields card entry (opt-in rail).
+// Author: Daniel Wilson Kemp — MIT.
+//
+// Drives the REAL shipped widget (src/main/resources/public/js/shipkit.js) from
+// the hostedfields fixture, whose in-page mock backend serves BOTH payment rails
+// and whose `window.HostedFields` stub speaks the SDK's real surface. Nothing
+// contacts the gateway: this suite runs over file:// with no server, no network
+// and no credentials, and that property is preserved here.
+//
+// It proves the three things that make the rail safe to ship:
+//   * opted in, the five gateway field slots render and the SDK gets the
+//     server's amount + externalId (never a client-chosen one)
+//   * `submit.result` does NOT buy a label — the purchase only happens after the
+//     SERVER reports approved AND a 3-D Secure liability shift
+//   * a session WITHOUT hosted-fields data still takes the original hosted-form
+//     iframe path, and an unloadable SDK recovers onto it
+
+const { test, expect } = require('@playwright/test');
+const AxeBuilder = require('@axe-core/playwright').default;
+const path = require('path');
+const fs = require('fs');
+const { pathToFileURL } = require('url');
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const HARNESS_URL = pathToFileURL(path.join(__dirname, 'fixtures', 'hostedfields.html')).href;
+const ARTIFACTS = path.join(REPO_ROOT, 'artifacts');
+
+test.beforeAll(() => {
+  fs.mkdirSync(ARTIFACTS, { recursive: true });
+});
+
+async function fillAddressAndContinue(page) {
+  await page.getByLabel('Recipient name').fill('Ada Lovelace');
+  await page.getByLabel('Street address').fill('1600 Pennsylvania Ave NW');
+  await page.getByLabel('City').fill('Washington');
+  await page.getByLabel('State / Province').fill('DC');
+  await page.getByLabel('Postal code').fill('20500');
+  await page.getByLabel('Country').fill('US');
+  await page.getByRole('button', { name: 'Verify & get rates' }).click();
+  await page.getByRole('button', { name: 'Continue to secure payment' }).click();
+}
+
+// Assert 0 serious/critical axe violations for a scope, with a readable failure.
+//
+// `color-contrast` is deliberately excluded and tracked as a SEPARATE, known
+// finding: the Lifted design-system muted token (`--sk-muted`/`--muted`
+// #6B7C9C) renders at ~3.3–4.49:1 on the ink surfaces, below the 4.5:1 WCAG-AA
+// floor. Fixing it re-colours the brand across the widget, site and demo and is
+// governed by the design system (CONTRACTS §5) — a design decision, not a test
+// change. This gate still enforces every structural, role, name and ARIA rule.
+async function expectNoSeriousA11yViolations(page, selector) {
+  const results = await new AxeBuilder({ page })
+    .include(selector)
+    .disableRules(['color-contrast'])
+    .analyze();
+  const blocking = results.violations.filter(
+    (v) => v.impact === 'serious' || v.impact === 'critical'
+  );
+  const summary = blocking.map(
+    (v) => `${v.impact} · ${v.id}: ${v.help} (${v.nodes.length} node[s])`
+  );
+  expect(blocking, `Serious/critical a11y violations:\n${summary.join('\n')}`).toEqual([]);
+}
+
+test.describe('ShipKit widget — Hosted Fields card entry', () => {
+  test('opted in: five field slots render, and the label is bought only after server approval', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(HARNESS_URL);
+    await page.evaluate(() => window.__initWidget({ cardEntry: 'hosted-fields' }));
+    await fillAddressAndContinue(page);
+
+    // --- The five gateway-owned slots, by the SDK's exact field names ------
+    for (const id of ['sk-hf-name', 'sk-hf-number', 'sk-hf-exp', 'sk-hf-cvv', 'sk-hf-submit']) {
+      await expect(page.locator('#' + id)).toBeVisible();
+    }
+    // Card data lives in the gateway's frames, never in this page's inputs.
+    await expect(page.locator('.sk__hf-slot iframe')).toHaveCount(4);
+    // The hosted-FORM iframe must not be on the page at all on this rail.
+    await expect(page.locator('iframe.sk__iframe')).toHaveCount(0);
+
+    // --- What the widget handed the SDK ------------------------------------
+    const created = await page.evaluate(() => window.__hf.created);
+    expect(created.token).toBe('hf_test_jwt');
+    // 7.36 + 12%/50c markup = 8.74 — the SERVER's number, echoed straight
+    // through. The widget never computes or sends an amount.
+    expect(created.amount).toBe('8.74');
+    expect(created.externalId).toMatch(/^shipkit-\d+-sess_hf_/);
+    expect(created.externalId.length).toBeLessThanOrEqual(64);
+    expect(created.fieldNames).toEqual(
+      ['cardCvv', 'cardExpiration', 'cardHolderName', 'cardNumber', 'submit']
+    );
+    // The buyer's verified ship-to is sent as the 3-D Secure address block.
+    expect(created.shipping).toEqual({
+      address1: '1600 Pennsylvania Ave NW',
+      city: 'Washington',
+      state: 'DC',
+      zip: '20500',
+      country: 'US'
+    });
+
+    await expectNoSeriousA11yViolations(page, '#ship');
+    await page.screenshot({ path: path.join(ARTIFACTS, 'widget-03-hosted-fields.png') });
+
+    // No label has been bought yet — nothing has been submitted.
+    expect(await page.evaluate(() => window.__purchaseCalls)).toBe(0);
+
+    // --- Submit: the SDK charges, the SERVER releases the label ------------
+    await page.locator('[data-hf-submit]').click();
+    // submit.result{result:true} arrives immediately, but the mock's first status
+    // poll is `pending` — so a purchase here would prove the browser event was
+    // trusted. The label may only appear after the second, approved poll.
+    await expect(page.locator('.sk__track')).toContainText('9400 1000 0000 8765 4321 00');
+    await expect(page.getByRole('link', { name: 'Download label' })).toBeVisible();
+
+    const hf = await page.evaluate(() => window.__hf.events);
+    expect(hf).toContain('hostedFields.ready');
+    expect(hf).toContain('submit.processing');
+    expect(hf).toContain('3ds.start');
+    expect(hf).toContain('submit.result');
+
+    const capture = await page.evaluate(() => window.__capture);
+    expect(capture.onPurchase.length).toBe(1);
+    expect(capture.onEvtPurchase.length).toBe(1);
+    expect(capture.onError.length).toBe(0);
+    expect(await page.evaluate(() => window.__purchaseCalls)).toBe(1);
+
+    // --- destroy() tears the SDK down, not just the DOM --------------------
+    const destroyed = await page.evaluate(() => {
+      window.__widget.destroy();
+      return {
+        sdkDestroyed: window.__hf.destroyed === true,
+        childCount: document.querySelector('#ship').childElementCount
+      };
+    });
+    expect(destroyed.sdkDestroyed).toBe(true);
+    expect(destroyed.childCount).toBe(0);
+
+    expect(pageErrors, pageErrors.join('\n')).toEqual([]);
+  });
+
+  test('not opted in: the session takes the original hosted-form iframe path unchanged', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(HARNESS_URL);
+    // No cardEntry option at all — exactly how every deployed embed is configured.
+    await page.evaluate(() => window.__initWidget());
+    await fillAddressAndContinue(page);
+
+    await expect(page.locator('iframe.sk__iframe')).toHaveAttribute(
+      'title',
+      '3-D Secure card payment'
+    );
+    // The Hosted Fields rail was never touched: not even asked for.
+    await expect(page.locator('.sk__hf-slot')).toHaveCount(0);
+    expect(await page.evaluate(() => window.__hf.created)).toBeNull();
+    expect(await page.evaluate(() => window.__hfSessionCalls)).toBe(0);
+
+    // The hosted form still ends in a bought label after the approved poll.
+    await expect(page.locator('.sk__track')).toContainText('9400 1000 0000 8765 4321 00');
+    expect(pageErrors, pageErrors.join('\n')).toEqual([]);
+  });
+
+  test('opted in but the SDK cannot load: recovers onto the hosted form', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(HARNESS_URL);
+    // Stand in for a host page whose CSP blocks the gateway script host: the
+    // <script src> load fails, exactly as `script-src 'self'` makes it fail.
+    await page.evaluate(() => {
+      delete window.HostedFields;
+      window.__initWidget({ cardEntry: 'hosted-fields' });
+    });
+    await fillAddressAndContinue(page);
+
+    // It really did take the Hosted Fields rail first — the recovery is what put
+    // the buyer on the hosted form, not a widget that ignored the option.
+    expect(await page.evaluate(() => window.__hfSessionCalls)).toBe(1);
+    await expect(page.locator('iframe.sk__iframe')).toHaveAttribute(
+      'title',
+      '3-D Secure card payment'
+    );
+    await expect(page.locator('.sk__track')).toContainText('9400 1000 0000 8765 4321 00');
+    expect(pageErrors, pageErrors.join('\n')).toEqual([]);
+  });
+});

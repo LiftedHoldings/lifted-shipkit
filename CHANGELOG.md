@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Hosted Fields card entry with forced 3-D Secure** (2026-08-12) — an
+  **opt-in, additive** payment rail: `POST /api/payment/hosted-fields/session`
+  mints a short-lived, origin-bound Hosted Fields access token and returns the
+  browser SDK's asset URL, so the card number, expiry, CVV and cardholder name
+  render **in the merchant's page** as gateway-owned cross-origin iframes and
+  3-D Secure runs in place. Enable it in the widget with
+  `data-card-entry="hosted-fields"` (or `cardEntry: 'hosted-fields'`).
+
+  **Why:** the hosted-form rail with forced 3-D Secure fails platform-side at
+  submit — the gateway rejects its own token (`could not validate jwt token`)
+  and never issues the 3-D Secure check — so a merchant on a forced-3DS terminal
+  could not complete a payment through it at all.
+
+  Nothing about the existing rail changes. `POST /api/payment/session`,
+  `/api/payment/status/{id}`, `/api/payment/return/{id}` and
+  `/api/payment/purchase-label/{id}` are byte-identical, and the new endpoint
+  writes the **same** session shape and `externalId` scheme, so status
+  verification and label purchase work against it unchanged. The amount stays
+  server-authoritative (rate + markup + surcharge, BigDecimal HALF_UP 2dp) and a
+  client-sent amount is still ignored; a label is still bought **only** when the
+  server reports `approved` **and** a 3-D Secure liability shift — a browser
+  `submit.result` event buys nothing.
+
+  The token's `domain` claim is taken from the request's `Origin` header (the
+  SDK refuses a token whose claim is not byte-identical to
+  `window.location.origin`), never from the body and never hardcoded. A missing
+  or malformed `Origin` is a `400`; an origin outside `SHIPKIT_CORS_ORIGINS` is
+  a `403`, so a lifted publishable key cannot mint tokens against the merchant's
+  terminal from an attacker's site. **Pin `SHIPKIT_CORS_ORIGINS` in production**
+  — the default `*` allows any origin. The route is publishable-key safe and
+  rate-limited alongside the other paid paths.
+
+  Every failure mode degrades to the hosted form rather than stranding a buyer:
+  an older backend with no such route, an unconfigured gateway, a refused
+  origin, or a host-page CSP that blocks the SDK.
+
 - **`data-from` on the managed script tag** (2026-07-28) — the copy-paste
   snippet can now carry the address you ship **from**, as JSON
   (`data-from='{"street1":…,"city":…,"state":…,"zip":…,"country":"US"}'`) or as
@@ -32,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admin-gated `/api/keys` routes.
 
 ### Fixed
+
+- **Hosted Fields token minting parsed the wrong response key** (2026-08-12) —
+  `LiftedPaymentsClient.hostedFieldsToken` read `accessToken`/`token`, but the
+  gateway returns the JWT as snake_case `access_token`. Every real mint would
+  have failed with "Lifted Payments did not return a Hosted Fields token" while
+  the camelCase test mock stayed green. `access_token` is now read first, the
+  aliases are still tolerated, and `expires_at` is surfaced. A loopback http
+  origin (`http://127.0.0.1:<port>` / `http://localhost:<port>`) is now accepted
+  so local development can exercise the real flow; every other origin is still
+  https-only.
 
 - **Every 3-D Secure card payment ended on a raw `401`** (2026-07-28) — the
   gateway returns the cardholder to `GET /api/payment/return/{sessionId}` as a
