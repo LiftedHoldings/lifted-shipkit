@@ -76,7 +76,7 @@ Pass options to `ShipKit.init(options)`, or set the `data-*` equivalents on the 
 | `apiKey` | `data-api-key` | string | — | Self-host **publishable** ShipKit key (`pk_live_…`/`pk_test_…`) — safe in the browser. Sent as the `ShipKit-Api-Key` header. |
 | `managedKey` | `data-managed-key` | string | — | Managed **publishable** ShipKit key (`pk_live_…`). Routes to the Lifted managed edge; omit `endpoint`. Also sent as `ShipKit-Api-Key`. |
 | `theme` | `data-theme` | `'auto' \| 'light' \| 'dark'` | `'auto'` | Color theme. `auto` follows `prefers-color-scheme`. |
-| `cardEntry` | `data-card-entry` | `'hosted-fields'` | — (hosted form) | Opt into **in-page Hosted Fields** card entry instead of the hosted-form redirect. See [Card entry: Hosted Fields](#card-entry-hosted-fields-opt-in). |
+| `cardEntry` | `data-card-entry` | `'hosted-form'` | — (in-page Hosted Fields) | **In-page Hosted Fields is the default and needs no configuration.** Pass `'hosted-form'` only to force the older hosted-form iframe. See [Card entry: Hosted Fields](#card-entry-hosted-fields-opt-in). |
 | `defaultCountry` | `data-default-country` | string | `'US'` | ISO country pre-filled in the address form. |
 | `from` | — | object | — | Pre-fill the from-address (name, company, street1, city, state, zip, country, phone). |
 | `parcel` | — | object | — | Pre-fill parcel dimensions (`length`, `width`, `height` in inches; `weight` in ounces). |
@@ -129,7 +129,7 @@ One more event has no `on…` init shorthand and is only reachable through
 
 | Event | Payload | Fired when |
 |---|---|---|
-| `cardEntryFallback` | `ShipKitError` (`.stage`, `.message`, `.detail`) | `cardEntry: 'hosted-fields'` could not run and the widget dropped to the hosted form. See [Card entry: Hosted Fields](#card-entry-hosted-fields-opt-in) — on a terminal that forces 3-D Secure this is an outage, not a graceful degrade. |
+| `cardEntryFallback` | `ShipKitError` (`.stage`, `.message`, `.detail`) | In-page Hosted Fields could not run and the widget dropped to the hosted form. See [Card entry: Hosted Fields](#card-entry-hosted-fields-opt-in) — on a terminal that forces 3-D Secure this is an outage, not a graceful degrade. |
 
 ## Instance methods
 
@@ -341,13 +341,16 @@ Turn it on with one attribute (or one init option):
 <script src="https://shipkit.liftedholdings.com/js/shipkit.js"
   data-managed-key="pk_live_xxx"
   data-mount="#shipkit"
-  data-card-entry="hosted-fields"
   data-from='{"street1":"1 Main St","city":"Austin","state":"TX","zip":"78701","country":"US"}'
   defer></script>
 ```
 
 ```js
-ShipKit.init({ mount: '#ship', endpoint: '/api', apiKey: 'pk_live_…', cardEntry: 'hosted-fields' });
+// In-page fields are the default — nothing to configure.
+ShipKit.init({ mount: '#ship', endpoint: '/api', apiKey: 'pk_live_…' });
+
+// Force the older hosted-form iframe instead:
+// ShipKit.init({ …, cardEntry: 'hosted-form' });
 ```
 
 **Why it exists.** The hosted-form rail with forced 3-D Secure fails platform-side at
@@ -423,7 +426,7 @@ when the server approves it.
 
 Under the hood the widget calls the [REST API](api.md) in order: `address/verify` →
 `shipment/create` (+ optional `shipment/smartrates`) → `payment/session` (or
-`payment/hosted-fields/session` when `cardEntry: 'hosted-fields'`) → 3-D Secure tokenized
+`payment/hosted-fields/session` by default) → 3-D Secure tokenized
 card entry → poll `payment/status` (server-verified) → `payment/purchase-label`.
 You never touch card data — it is entered in Lifted Payments' hosted, tokenized fields. See
 [3-D Secure explained](3d-secure.md).

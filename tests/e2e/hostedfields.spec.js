@@ -140,13 +140,14 @@ test.describe('ShipKit widget — Hosted Fields card entry', () => {
     expect(pageErrors, pageErrors.join('\n')).toEqual([]);
   });
 
-  test('not opted in: the session takes the original hosted-form iframe path unchanged', async ({ page }) => {
+  test('opting out with hosted-form takes the original iframe path unchanged', async ({ page }) => {
     const pageErrors = [];
     page.on('pageerror', (e) => pageErrors.push(String(e)));
 
     await page.goto(HARNESS_URL);
-    // No cardEntry option at all — exactly how every deployed embed is configured.
-    await page.evaluate(() => window.__initWidget());
+    // In-page fields are the default, so the ESCAPE HATCH is what needs proving:
+    // an integrator who asks for the old iframe still gets exactly it.
+    await page.evaluate(() => window.__initWidget({ cardEntry: 'hosted-form' }));
     await fillAddressAndContinue(page);
 
     await expect(page.locator('iframe.sk__iframe')).toHaveAttribute(

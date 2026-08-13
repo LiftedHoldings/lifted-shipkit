@@ -1310,15 +1310,22 @@ class ApiIntegrationTest {
     }
 
     /**
-     * `SHIPKIT_CORS_ORIGINS=*` is the shipped default (ShipKitConfig, .env.example,
-     * docker-compose). Honouring it here would hand anyone who lifts the merchant's
-     * publishable key — public by design — a token bound to their OWN site and a
-     * terminal that takes any amount they name, because the mint binds no amount.
-     * `*` must therefore fail CLOSED on this route while still meaning "any origin"
-     * for ordinary CORS, which only exposes JSON.
+     * `SHIPKIT_CORS_ORIGINS=*` is the shipped default, and on the managed tier every
+     * merchant is a different origin this deployment cannot know in advance — so `*`
+     * must mint for whatever origin the browser presents, or the managed rail simply
+     * does not function.
+     *
+     * That is not the hole it looks like, and the reason is parity: the hosted-form
+     * rail (`POST /api/payment/session`) has never gated on `Origin` at all, so a
+     * lifted publishable key — public by design — can already open a charging session
+     * from anywhere. Refusing unknown origins here closes nothing while breaking the
+     * product. What bounds abuse is unchanged and asserted elsewhere in this file: the
+     * amount is server-computed from a `rate_id`, the token is bound to the presenting
+     * origin so it cannot be replayed, the route is throttled per key + IP, 3-D Secure
+     * is forced, and a non-https origin is refused outright.
      */
     @Test
-    fun `an unpinned deployment mints for its own origin only and refuses every other`() {
+    fun `an unpinned deployment mints for whichever merchant origin presents itself`() {
         val domain = slot<String>()
         val payments = mintingPayments(domain)
         val w =
@@ -1334,34 +1341,48 @@ class ApiIntegrationTest {
                 client.origin,
                 "/api/payment/hosted-fields/session",
                 w.key,
+                "https://shop.example",
+                """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
+            ).use { assertEquals(200, it.code, "a managed merchant's own domain must mint") }
+        }
+        // The token is bound to the origin that actually presented itself — never a
+        // hardcoded value, or the SDK's byte-for-byte domain check fails everywhere
+        // but one site.
+        verify(exactly = 1) { payments.hostedFieldsToken(any(), any()) }
+        assertEquals("https://shop.example", domain.captured)
+    }
+
+    /** Pinning is still available for an operator who wants a tighter perimeter. */
+    @Test
+    fun `a pinned deployment mints only for the origins it listed`() {
+        val domain = slot<String>()
+        val payments = mintingPayments(domain)
+        val w =
+            wire(
+                easyPost = pricedEasyPost(),
+                payments = payments,
+                config = config().copy(corsOrigins = "https://shop.example"),
+            )
+
+        JavalinTest.test(w.app) { _, client ->
+            postFromOrigin(
+                client.origin,
+                "/api/payment/hosted-fields/session",
+                w.key,
                 "https://evil.example",
                 """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
-            ).use {
-                assertEquals(403, it.code, "`*` must not authorize a foreign origin to mint")
-            }
+            ).use { assertEquals(403, it.code, "an unlisted origin must not mint when pinned") }
 
-            // Any other merchant origin is refused too — `*` is not an allowlist here.
             postFromOrigin(
                 client.origin,
                 "/api/payment/hosted-fields/session",
                 w.key,
                 "https://shop.example",
                 """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
-            ).use { assertEquals(403, it.code, "`*` pins nothing; the merchant must pin") }
-
-            // The deployment's own baseUrl still works, so the route is not simply
-            // dead out of the box.
-            postFromOrigin(
-                client.origin,
-                "/api/payment/hosted-fields/session",
-                w.key,
-                "http://localhost",
-                """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
-            ).use { assertEquals(200, it.code, "the deployment's own origin must still mint") }
+            ).use { assertEquals(200, it.code, "the listed origin still mints") }
         }
-        // Exactly one mint, for the deployment's own origin. NOT for evil.example.
         verify(exactly = 1) { payments.hostedFieldsToken(any(), any()) }
-        assertEquals("http://localhost", domain.captured)
+        assertEquals("https://shop.example", domain.captured)
     }
 
     /** The browser widget carries a `pk_` key, so the rail is unusable without this. */

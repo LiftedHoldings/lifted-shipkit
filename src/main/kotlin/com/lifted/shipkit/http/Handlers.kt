@@ -703,9 +703,13 @@ class Handlers(
      * equals `window.location.origin` exactly, so the domain MUST come from the
      * request's `Origin` header — never the body (a client-chosen domain is a
      * client-chosen victim) and never a hardcoded value (which would break every
-     * merchant origin but one). A missing or malformed `Origin` is a `400`; an
-     * origin outside the deployment's configured CORS allowlist is a `403`, so a
-     * lifted publishable key cannot mint tokens bound to an attacker's site.
+     * merchant origin but one). A missing or malformed `Origin` is a `400`, and
+     * a non-https origin (loopback excepted) is refused outright. When the
+     * operator has pinned `SHIPKIT_CORS_ORIGINS` to an explicit list, an origin
+     * outside it is a `403`; under the default `*` any valid origin may mint,
+     * which is what makes the managed tier — every merchant on its own domain —
+     * work at all. See [isAllowedHostedFieldsOrigin] for why that is not the
+     * weak point it looks like.
      *
      * The amount is NOT bound by the mint — Hosted Fields takes it in the browser.
      * Server authority therefore rests, exactly as before, on the persisted
@@ -745,9 +749,9 @@ class Handlers(
                 return@withPayments fail(
                     ctx,
                     403,
-                    "This origin is not allowed to run Hosted Fields on this deployment. " +
-                        "Add it to SHIPKIT_CORS_ORIGINS (the default `*` mints for this " +
-                        "deployment's own origin only).",
+                    "This origin is not in this deployment's SHIPKIT_CORS_ORIGINS " +
+                        "allowlist. Add it, or set SHIPKIT_CORS_ORIGINS=* to mint for " +
+                        "any origin (the default).",
                 )
             }
 
@@ -862,10 +866,37 @@ class Handlers(
      * for its own `baseUrl`; the widget falls back to the hosted form on the 403,
      * so nothing else stops working.
      */
+
+    /**
+     * Whether [origin] may mint a Hosted Fields token on this deployment.
+     *
+     * `*` (the default) means **any** origin, matching this deployment's CORS
+     * posture and — more to the point — the hosted-form rail, which has never
+     * gated on `Origin` at all. That parity is the argument: a publishable key
+     * is embedded in page source by design, so anyone holding one can already
+     * open a charging session via `POST /api/payment/session` from anywhere.
+     * Refusing unknown origins *here* would not close that door; it would only
+     * break the managed tier, where every merchant is a different origin that
+     * this deployment has no way to know in advance.
+     *
+     * What actually bounds the abuse, and is unchanged:
+     *  - the amount is server-computed from a `rate_id` — no attacker-chosen sums,
+     *  - the minted token is bound to this exact origin, so it cannot be replayed
+     *    on another site,
+     *  - the route is throttled per key + IP as a denial-of-wallet cap,
+     *  - 3-D Secure is forced, which is precisely the control that makes card
+     *    testing on this rail unattractive,
+     *  - the origin is still required to be https (loopback excepted) and a bare
+     *    `scheme://host[:port]`, rejected outright otherwise.
+     *
+     * An operator who wants a tighter perimeter sets an explicit
+     * `SHIPKIT_CORS_ORIGINS` list, and then only those origins (plus this
+     * deployment's own `baseUrl`) may mint.
+     */
     private fun isAllowedHostedFieldsOrigin(origin: String): Boolean {
         if (origin.equals(normalizeOrigin(config.baseUrl), ignoreCase = true)) return true
         val allow = config.corsOrigins.trim()
-        if (allow == "*") return false
+        if (allow == "*") return true
         return allow
             .split(",")
             .asSequence()

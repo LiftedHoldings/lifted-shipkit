@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **In-page card fields with forced 3-D Secure are now the DEFAULT** (2026-08-13) — the
+  managed snippet stays one script tag with no new attributes. The gateway's own
+  hosted form cannot complete a 3-D Secure payment (it rejects its own JWT at
+  submit), so the rail that works is the default rather than an opt-in. Any
+  deployment that cannot run it — an older backend without the route, an
+  unconfigured gateway, a page CSP that blocks the gateway frames — falls back to
+  the hosted form automatically and reports it through the new `cardEntryFallback`
+  event, so the worst case is exactly the previous behaviour. Force the old iframe
+  with `data-card-entry="hosted-form"`.
+- Minting is **not** gated on a registered origin. The token is bound to whichever
+  origin the browser presents, which is what the SDK requires; the hosted-form rail
+  has never gated on `Origin` either, so gating here would break every managed
+  merchant without closing anything. Abuse stays bounded by the server-computed
+  amount, the per-key+IP throttle, https-only origins, and forced 3-D Secure itself.
+  An operator wanting a tighter perimeter still pins `SHIPKIT_CORS_ORIGINS`.
+
 - **Hosted Fields card entry with forced 3-D Secure** (2026-08-12) — an
   **opt-in, additive** payment rail: `POST /api/payment/hosted-fields/session`
   mints a short-lived, origin-bound Hosted Fields access token and returns the

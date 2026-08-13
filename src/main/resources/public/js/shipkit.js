@@ -1273,10 +1273,23 @@
     this._hfStarted = false;
   };
 
-  /** True when this deployment opted into the Hosted Fields card-entry rail. */
+  /**
+   * True unless the integrator explicitly asked for the old hosted-form iframe.
+   *
+   * In-page fields are the DEFAULT because they are the only card entry that
+   * completes on a 3-D Secure terminal — the gateway's own hosted form fails 3DS
+   * at submit — and because requiring an attribute to get a working checkout is
+   * a trap: the snippet stays one script tag and simply works. Defaulting costs
+   * nothing when the rail is unavailable: an older backend without the route, an
+   * unconfigured gateway or a refused mint all fall back to the hosted form
+   * automatically (see startPayment), so the worst case is exactly today's
+   * behaviour.
+   *
+   * `data-card-entry="hosted-form"` is the escape hatch back to the iframe.
+   */
   function wantsHostedFields(config) {
     var mode = String((config && config.cardEntry) || '').toLowerCase().replace(/[-_]/g, '');
-    return mode === 'hostedfields' || mode === 'fields';
+    return !(mode === 'hostedform' || mode === 'form' || mode === 'iframe' || mode === 'off');
   }
 
   // Poll payment status until the issuer approves (or declines / times out),
@@ -1527,10 +1540,12 @@
      * @param {Object} [config.from]            Optional pre-filled ship-from address.
      * @param {Object} [config.parcel]          Parcel dims/weight { length,width,height,weight } (weight in oz).
      * @param {'dark'|'light'} [config.theme]   Force a theme; omit to inherit the page.
-     * @param {'hosted-fields'} [config.cardEntry] Opt into in-page Hosted Fields card
-     *   entry (forced 3-D Secure, gateway-owned field iframes) instead of the default
-     *   redirect to a hosted form. Falls back to the hosted form automatically if the
-     *   backend, the gateway or the host page's CSP will not support it.
+     * @param {'hosted-form'} [config.cardEntry] Card entry model. In-page Hosted
+     *   Fields (forced 3-D Secure, gateway-owned field iframes) is the DEFAULT and
+     *   needs no configuration; pass `'hosted-form'` to force the older hosted-form
+     *   iframe instead. The default falls back to the hosted form automatically when
+     *   the backend, the gateway or the host page's CSP will not support it, so
+     *   leaving this unset is always at least as good as setting it.
      * @param {Function} [config.onQuote]       ({ shipmentId, rates }) => void — first `quote` handler.
      * @param {Function} [config.onPurchase]    (label) => void — first `purchase` handler.
      * @param {Function} [config.onError]       (error) => void — first `error` handler.
@@ -1593,8 +1608,8 @@
       endpoint: tag.getAttribute('data-endpoint') || undefined,
       apiKey: tag.getAttribute('data-api-key') || undefined,
       theme: tag.getAttribute('data-theme') || undefined,
-      // Opt into in-page card fields: data-card-entry="hosted-fields". Omitted
-      // (the default) keeps the hosted-form redirect, unchanged.
+      // In-page card fields are the default and need no attribute. The escape
+      // hatch back to the old iframe is data-card-entry="hosted-form".
       cardEntry: tag.getAttribute('data-card-entry') || undefined,
       from: parseTagFrom(tag) || undefined
     };

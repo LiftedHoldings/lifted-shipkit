@@ -95,8 +95,7 @@ in place of `endpoint`.
 
 ### Optional: in-page Hosted Fields card entry
 
-By default the card step frames a hosted payment page. Add `data-card-entry="hosted-fields"`
-(or `cardEntry: 'hosted-fields'`) to render the card fields **in your page** instead — as
+The card fields render **in your page** by default — nothing to add to the snippet — as
 gateway-owned cross-origin iframes, with the same forced 3-D Secure and the same
 server-verified purchase rule. It exists because the hosted-form rail's forced 3-D Secure
 fails platform-side at submit.
@@ -105,7 +104,6 @@ fails platform-side at submit.
 <script src="https://shipkit.liftedholdings.com/js/shipkit.js"
   data-managed-key="pk_live_your_publishable_key"
   data-endpoint="https://shipkit.liftedholdings.com/api"
-  data-card-entry="hosted-fields"
   data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
   data-mount="#shipkit" defer></script>
 ```
