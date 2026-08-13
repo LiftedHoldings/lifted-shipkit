@@ -1107,11 +1107,24 @@ class LiftedPaymentsClient(
      */
     private fun parseTxnAmount(txn: Map<*, *>): BigDecimal? {
         val raw = txn["amount"] ?: txn["capturedAmount"] ?: txn["authorizedAmount"]
-        return when (raw) {
-            is Number -> runCatching { BigDecimal(raw.toString()) }.getOrNull()
-            is String -> raw.trim().takeIf { it.isNotEmpty() }?.let { it.toBigDecimalOrNull() }
-            else -> null
+        val parsed =
+            when (raw) {
+                is Number -> runCatching { BigDecimal(raw.toString()) }.getOrNull()
+                is String -> raw.trim().takeIf { it.isNotEmpty() }?.let { it.toBigDecimalOrNull() }
+                else -> null
+            }
+        if (parsed == null) {
+            // A record we cannot price is the one case where amount reconciliation
+            // silently does not happen, so make it OBSERVABLE rather than invisible:
+            // the caller refuses the buy on the Hosted Fields rail, and this line is
+            // what tells an operator WHICH key the gateway actually used. Only the
+            // key names are logged — never the values, which are cardholder data.
+            log.warn(
+                "Transaction carries no readable amount (keys={}); reconciliation cannot run",
+                txn.keys,
+            )
         }
+        return parsed
     }
 
     // ---- HTTP + JSON helpers -------------------------------------------------

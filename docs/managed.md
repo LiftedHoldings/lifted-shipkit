@@ -112,9 +112,17 @@ fails platform-side at submit.
 
 Your page must be served over **HTTPS** (the card token is bound to your exact origin), and
 your Content-Security-Policy must allow the gateway host as a `script-src` and `frame-src`.
-If either is missing, the widget falls back to the hosted form on its own — nothing breaks.
-Managed deployments pin the allowed embedding origins per key, so tell Lifted which domains
-you will embed on. Full details: [Card entry: Hosted Fields](integration.md#card-entry-hosted-fields-opt-in).
+If either is missing the widget falls back to the hosted form on its own and fires a
+`cardEntryFallback` event — **watch for it**, because on a terminal that forces 3-D Secure the
+hosted form cannot complete, so the fallback is a recovery only on terminals where 3-D Secure
+is optional.
+
+**Tell Lifted which domains you will embed on.** Embedding origins are pinned **per
+deployment** (`SHIPKIT_CORS_ORIGINS`), not per key: the managed edge's allowlist is the union
+of every tenant's domains, and a key is not restricted to the subset you named. Any origin
+outside the deployment allowlist is refused with `403`. If you need a boundary that a key
+cannot cross, run your own deployment. Full details:
+[Card entry: Hosted Fields](integration.md#card-entry-hosted-fields-opt-in).
 
 ## How managed is priced — transparently
 

@@ -308,9 +308,14 @@ still bought only on `approved` **and** a liability shift.
 **An `Origin` header is required.** The SDK refuses a token whose `domain` claim is not
 byte-identical to `window.location.origin`, so the domain comes from the request's `Origin`,
 never from the body. A missing or malformed `Origin` is a `400`; an origin outside
-`SHIPKIT_CORS_ORIGINS` is a `403`. Pin that variable in production — the default `*` allows
-any origin. Reachable with a publishable `pk_…` key and rate-limited like the other paid
-paths.
+`SHIPKIT_CORS_ORIGINS` is a `403`.
+
+**You must pin `SHIPKIT_CORS_ORIGINS` to use this endpoint.** The mint binds no amount, so
+the origin allowlist is the only server-side gate on a credential that authorizes a card
+charge — and a publishable key is public by design. The default `*` therefore **fails closed
+here** and mints only for the deployment's own `SHIPKIT_BASE_URL` origin, even though it
+still means "any origin" for ordinary CORS. Reachable with a publishable `pk_…` key and
+rate-limited like the other paid paths.
 
 **Request**
 

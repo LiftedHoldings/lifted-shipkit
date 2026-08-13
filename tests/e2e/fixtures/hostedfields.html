@@ -33,6 +33,14 @@
       document.dispatchEvent(new CustomEvent(type, { detail: detail || {}, bubbles: true }));
     }
 
+    // The SDK's create() RETURN VALUE is not part of the verified Maverick
+    // contract — only its arguments and its events are. Flipping this to true
+    // makes the stub return `undefined`, which is the shape the widget must not
+    // depend on: it once read "did the fields start?" off this value, so an SDK
+    // returning nothing inverted every later error into a start-up failure and
+    // re-minted a payment session on top of an in-flight one.
+    window.__hfCreateReturnsUndefined = false;
+
     window.HostedFields = {
       create: function (cfg) {
         window.__hf.created = {
@@ -76,8 +84,24 @@
         });
 
         setTimeout(function () { hfEmit('hostedFields.ready', {}); }, 0);
+        if (window.__hfCreateReturnsUndefined) return undefined;
         return { destroy: function () { window.__hf.destroyed = true; } };
       }
+    };
+
+    // Let a test dispatch an SDK error, or the browser's own CSP violation report
+    // for a blocked field iframe, at a moment of its choosing.
+    window.__hfError = function (message) { hfEmit('hostedFields.error', { message: message }); };
+    window.__cspBlockFrame = function (blockedURI, directive) {
+      // A plain Event carrying the fields the widget reads. The real event is a
+      // SecurityPolicyViolationEvent the BROWSER emits when it blocks the
+      // gateway's field iframes; this suite has no network and no CSP, so the
+      // report is stood in for exactly like the SDK itself is.
+      var ev = new Event('securitypolicyviolation', { bubbles: true });
+      ev.blockedURI = blockedURI;
+      ev.violatedDirective = directive || 'frame-src';
+      ev.effectiveDirective = directive || 'frame-src';
+      document.dispatchEvent(ev);
     };
   </script>
 </head>
@@ -177,7 +201,9 @@
               // loopback https URL stands in; the stub SDK is already loaded, so
               // this only has to be a URL the gate accepts.
               script_url: 'https://localhost/js/HostedFields.js',
-              external_id: 'shipkit-1750000000000-' + sid,
+              // The `hf-` marker the server stamps on this rail (it is what
+              // makes gateway-amount reconciliation mandatory server-side).
+              external_id: 'shipkit-hf-1750000000000-' + sid,
               domain: window.location.origin,
               amount: amt,
               subtotal: amt,
@@ -188,6 +214,9 @@
           }
 
           if (path === '/payment/session' && method === 'POST') {
+            // Counted so a test can prove the widget did NOT open a second,
+            // UNPAID payment session behind an in-flight poll.
+            window.__formSessionCalls = (window.__formSessionCalls || 0) + 1;
             var body2 = JSON.parse(options.body || '{}');
             var amount2 = priceOf(body2.rate_id);
             if (amount2 == null) return json({ error: 'Unknown rate_id' }, 400);
@@ -231,12 +260,13 @@
 
     window.__capture = {
       onQuote: [], onPurchase: [], onError: [],
-      onEvtQuote: [], onEvtPurchase: [], onEvtError: []
+      onEvtQuote: [], onEvtPurchase: [], onEvtError: [], onEvtCardEntryFallback: []
     };
     window.__mockFetch = makeMock();
     window.__widget = null;
     window.__purchaseCalls = 0;
     window.__hfSessionCalls = 0;
+    window.__formSessionCalls = 0;
     window.__noHostedFields = false;
 
     window.__initWidget = function (extra) {
@@ -255,7 +285,10 @@
 
       var w = window.ShipKit.init(cfg);
       w.on('purchase', function (l) { window.__capture.onEvtPurchase.push({ trackingCode: l.trackingCode }); })
-       .on('error', function (e) { window.__capture.onEvtError.push({ stage: e.stage }); });
+       .on('error', function (e) { window.__capture.onEvtError.push({ stage: e.stage }); })
+       .on('cardEntryFallback', function (e) {
+         window.__capture.onEvtCardEntryFallback.push({ stage: e && e.stage, message: e && e.message });
+       });
 
       window.__widget = w;
       return true;

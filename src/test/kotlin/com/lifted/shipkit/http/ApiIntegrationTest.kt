@@ -562,11 +562,11 @@ class ApiIntegrationTest {
     // ---- Payment charge-window + amount reconciliation ------------------------
 
     @Test
-    fun `a purchase on an expired session is refused and never buys a label`() {
+    fun `a purchase on an expired UNPAID session is refused and never buys a label`() {
         val easyPost = mockk<EasyPostService>()
         val payments = mockk<LiftedPaymentsClient>()
-        every { payments.verifyPayment(any()) } returns
-            PaymentVerification("approved", eci = "05", cavv = "cavv3ds", liabilityShift = true)
+        // Nothing was ever charged for this session.
+        every { payments.verifyPayment(any()) } returns PaymentVerification("pending")
         // createdAt 31 minutes ago → past the 30-minute charge window.
         val stale = session().copy(createdAt = System.currentTimeMillis() - 31 * 60 * 1000L)
         val store = InMemoryLabelStore().apply { savePaymentSession(stale) }
@@ -574,10 +574,107 @@ class ApiIntegrationTest {
 
         JavalinTest.test(w.app) { _, client ->
             post(client.origin, "/api/payment/purchase-label/s1", w.key).use {
-                assertEquals(410, it.code, "an expired session cannot be bought")
+                assertEquals(410, it.code, "an expired UNPAID session cannot be bought")
             }
         }
         verify(exactly = 0) { easyPost.buyLabel(any(), any(), any(), any()) }
+    }
+
+    /**
+     * The charge window kills stale UNPAID sessions. It must never strand a PAID
+     * one: a card submitted at 29:40 whose issuer challenge lands at 30:20 used to
+     * take the money and then 410 the label, with no refund path and a "Start over"
+     * button that charges the buyer again.
+     */
+    @Test
+    fun `an expired session whose card was actually charged still gets its label`() {
+        val easyPost = mockk<EasyPostService>()
+        val payments = mockk<LiftedPaymentsClient>()
+        every { payments.verifyPayment(any()) } returns
+            PaymentVerification(
+                "approved",
+                eci = "05",
+                cavv = "cavv3ds",
+                liabilityShift = true,
+                amount = BigDecimal("8.74"),
+            )
+        every { easyPost.buyLabel(any(), any(), any(), any()) } returns boughtLabel()
+        // Charged inside the window; the approval landed after it closed.
+        val late = session().copy(createdAt = System.currentTimeMillis() - 31 * 60 * 1000L)
+        val store = InMemoryLabelStore().apply { savePaymentSession(late) }
+        val w = wire(easyPost = easyPost, payments = payments, store = store)
+
+        JavalinTest.test(w.app) { _, client ->
+            post(client.origin, "/api/payment/purchase-label/s1", w.key).use {
+                assertEquals(200, it.code, "a paid session must not be stranded by the window")
+                assertTrue(it.body!!.string().contains("https://label.example/1.png"))
+            }
+        }
+        verify(exactly = 1) { easyPost.buyLabel(any(), any(), any(), any()) }
+    }
+
+    /**
+     * On the Hosted Fields rail the BROWSER supplies the charged amount, so the
+     * gateway-amount comparison is the ONLY control binding the charge to the
+     * server-computed quote. It may not fail open: a record whose amount this
+     * server cannot read must refuse the buy, or a client that chose
+     * `amount:"0.50"` gets a full-price label and EasyPost is charged for it.
+     */
+    @Test
+    fun `a hosted-fields session with no readable gateway amount refuses the buy`() {
+        val easyPost = mockk<EasyPostService>()
+        val payments = mockk<LiftedPaymentsClient>()
+        // Approved + liability shift, but the gateway record carried the amount
+        // under a key `parseTxnAmount` does not read → amount == null.
+        every { payments.verifyPayment(any()) } returns
+            PaymentVerification(
+                "approved",
+                eci = "05",
+                cavv = "cavv3ds",
+                liabilityShift = true,
+                amount = null,
+            )
+        val hf = session().copy(externalId = "shipkit-hf-1754000000000-abc")
+        val store = InMemoryLabelStore().apply { savePaymentSession(hf) }
+        val w = wire(easyPost = easyPost, payments = payments, store = store)
+
+        JavalinTest.test(w.app) { _, client ->
+            post(client.origin, "/api/payment/purchase-label/s1", w.key).use {
+                assertEquals(402, it.code, "an unconfirmable amount must refuse the buy")
+            }
+        }
+        verify(exactly = 0) { easyPost.buyLabel(any(), any(), any(), any()) }
+    }
+
+    /**
+     * The hosted-form rail fixes the amount server-side at form creation, so an
+     * unreadable gateway amount there is not an amount-control failure. Keep its
+     * best-effort behaviour rather than breaking a working rail on a record shape
+     * this deployment has not seen before.
+     */
+    @Test
+    fun `a hosted-form session with no readable gateway amount still buys`() {
+        val easyPost = mockk<EasyPostService>()
+        val payments = mockk<LiftedPaymentsClient>()
+        every { payments.verifyPayment(any()) } returns
+            PaymentVerification(
+                "approved",
+                eci = "05",
+                cavv = "cavv3ds",
+                liabilityShift = true,
+                amount = null,
+            )
+        every { easyPost.buyLabel(any(), any(), any(), any()) } returns boughtLabel()
+        // session() carries a plain (non-`shipkit-hf-`) externalId.
+        val store = InMemoryLabelStore().apply { savePaymentSession(session()) }
+        val w = wire(easyPost = easyPost, payments = payments, store = store)
+
+        JavalinTest.test(w.app) { _, client ->
+            post(client.origin, "/api/payment/purchase-label/s1", w.key).use {
+                assertEquals(200, it.code)
+            }
+        }
+        verify(exactly = 1) { easyPost.buyLabel(any(), any(), any(), any()) }
     }
 
     @Test
@@ -1032,7 +1129,11 @@ class ApiIntegrationTest {
             wire(
                 easyPost = pricedEasyPost(),
                 payments = mintingPayments(domain),
-                config = config().copy(surcharge = SurchargeConfig.STANDARD),
+                config =
+                    config().copy(
+                        surcharge = SurchargeConfig.STANDARD,
+                        corsOrigins = "https://shop.example",
+                    ),
             )
 
         JavalinTest.test(w.app) { _, client ->
@@ -1071,6 +1172,10 @@ class ApiIntegrationTest {
                 // Same externalId scheme as the hosted-form rail, so status +
                 // purchase-label keep matching, and inside the 64-char HF cap.
                 assertTrue(stored.externalId.startsWith("shipkit-"), stored.externalId)
+                // The `hf-` marker is what makes amount reconciliation MANDATORY on
+                // this rail (see the no-readable-amount test); it rides in the
+                // existing external_id column so no deployment needs a migration.
+                assertTrue(stored.externalId.startsWith("shipkit-hf-"), stored.externalId)
                 assertTrue(stored.externalId.length <= 64, "externalId too long for Hosted Fields")
                 assertTrue(body.contains(""""external_id":"${stored.externalId}""""), body)
             }
@@ -1158,7 +1263,12 @@ class ApiIntegrationTest {
     @Test
     fun `the hosted-fields session folds the origin host to lower case before binding it`() {
         val domain = slot<String>()
-        val w = wire(easyPost = pricedEasyPost(), payments = mintingPayments(domain))
+        val w =
+            wire(
+                easyPost = pricedEasyPost(),
+                payments = mintingPayments(domain),
+                config = config().copy(corsOrigins = "https://shop.example:8443"),
+            )
 
         JavalinTest.test(w.app) { _, client ->
             postFromOrigin(
@@ -1180,7 +1290,12 @@ class ApiIntegrationTest {
     fun `the hosted-fields session rejects an unknown rate id without minting`() {
         val domain = slot<String>()
         val payments = mintingPayments(domain)
-        val w = wire(easyPost = pricedEasyPost(), payments = payments)
+        val w =
+            wire(
+                easyPost = pricedEasyPost(),
+                payments = payments,
+                config = config().copy(corsOrigins = "https://shop.example"),
+            )
 
         JavalinTest.test(w.app) { _, client ->
             postFromOrigin(
@@ -1192,6 +1307,61 @@ class ApiIntegrationTest {
             ).use { assertEquals(400, it.code) }
         }
         verify(exactly = 0) { payments.hostedFieldsToken(any(), any()) }
+    }
+
+    /**
+     * `SHIPKIT_CORS_ORIGINS=*` is the shipped default (ShipKitConfig, .env.example,
+     * docker-compose). Honouring it here would hand anyone who lifts the merchant's
+     * publishable key — public by design — a token bound to their OWN site and a
+     * terminal that takes any amount they name, because the mint binds no amount.
+     * `*` must therefore fail CLOSED on this route while still meaning "any origin"
+     * for ordinary CORS, which only exposes JSON.
+     */
+    @Test
+    fun `an unpinned deployment mints for its own origin only and refuses every other`() {
+        val domain = slot<String>()
+        val payments = mintingPayments(domain)
+        val w =
+            wire(
+                easyPost = pricedEasyPost(),
+                payments = payments,
+                // The DEFAULT config: corsOrigins = "*", baseUrl = "http://localhost".
+                config = config(),
+            )
+
+        JavalinTest.test(w.app) { _, client ->
+            postFromOrigin(
+                client.origin,
+                "/api/payment/hosted-fields/session",
+                w.key,
+                "https://evil.example",
+                """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
+            ).use {
+                assertEquals(403, it.code, "`*` must not authorize a foreign origin to mint")
+            }
+
+            // Any other merchant origin is refused too — `*` is not an allowlist here.
+            postFromOrigin(
+                client.origin,
+                "/api/payment/hosted-fields/session",
+                w.key,
+                "https://shop.example",
+                """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
+            ).use { assertEquals(403, it.code, "`*` pins nothing; the merchant must pin") }
+
+            // The deployment's own baseUrl still works, so the route is not simply
+            // dead out of the box.
+            postFromOrigin(
+                client.origin,
+                "/api/payment/hosted-fields/session",
+                w.key,
+                "http://localhost",
+                """{"shipment_id":"shp_1","rate_id":"rate_1"}""",
+            ).use { assertEquals(200, it.code, "the deployment's own origin must still mint") }
+        }
+        // Exactly one mint, for the deployment's own origin. NOT for evil.example.
+        verify(exactly = 1) { payments.hostedFieldsToken(any(), any()) }
+        assertEquals("http://localhost", domain.captured)
     }
 
     /** The browser widget carries a `pk_` key, so the rail is unusable without this. */

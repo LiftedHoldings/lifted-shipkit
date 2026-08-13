@@ -37,13 +37,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `window.location.origin`), never from the body and never hardcoded. A missing
   or malformed `Origin` is a `400`; an origin outside `SHIPKIT_CORS_ORIGINS` is
   a `403`, so a lifted publishable key cannot mint tokens against the merchant's
-  terminal from an attacker's site. **Pin `SHIPKIT_CORS_ORIGINS` in production**
-  — the default `*` allows any origin. The route is publishable-key safe and
-  rate-limited alongside the other paid paths.
+  terminal from an attacker's site.
 
-  Every failure mode degrades to the hosted form rather than stranding a buyer:
-  an older backend with no such route, an unconfigured gateway, a refused
-  origin, or a host-page CSP that blocks the SDK.
+  **`SHIPKIT_CORS_ORIGINS` must be pinned to use this rail, and its default `*`
+  fails CLOSED here** — an unpinned deployment mints only for its own
+  `SHIPKIT_BASE_URL` origin. The mint binds no amount (Hosted Fields takes it in
+  the browser), so the origin allowlist is the only server-side gate on a
+  credential that authorizes a card charge, and a publishable key is public by
+  design. `*` remains "any origin" for ordinary CORS, which only exposes JSON.
+  The route is publishable-key safe and rate-limited alongside the other paid
+  paths.
+
+  A session opened on this rail is stamped `shipkit-hf-…` in its `externalId`
+  (still `shipkit-`-prefixed, still inside the 64-character cap, no schema
+  change). `/api/payment/purchase-label/{id}` reads that marker and makes
+  gateway-amount reconciliation **mandatory** for those sessions: a transaction
+  record whose amount this server cannot read refuses the buy with `402` instead
+  of falling through. On this rail that comparison is the only thing binding the
+  charge to the server-computed quote, so it may not fail open.
+
+  Every failure mode degrades to the hosted form: an older backend with no such
+  route, an unconfigured gateway, a refused origin, a CSP-blocked SDK script, or
+  a CSP-blocked field iframe (caught from the browser's own violation report —
+  a blocked frame is still in the DOM, so probing the elements proves nothing).
+  Each one now fires a **`cardEntryFallback`** widget event carrying the
+  underlying error. **Subscribe to it:** on a terminal that *forces* 3-D Secure
+  the hosted form cannot complete, so for those merchants the fallback is an
+  outage, not a graceful degrade.
 
 - **`data-from` on the managed script tag** (2026-07-28) — the copy-paste
   snippet can now carry the address you ship **from**, as JSON
@@ -68,6 +88,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admin-gated `/api/keys` routes.
 
 ### Fixed
+
+- **A Hosted Fields error after the card was charged could charge the buyer
+  twice** (2026-08-12) — the widget decided "did the card fields start?" from
+  the value `HostedFields.create()` happened to return, which is not part of the
+  gateway SDK's documented contract. Against an SDK that returns nothing, every
+  later `hostedFields.error` looked like a start-up failure: the widget opened a
+  **second, unpaid** payment session and overwrote `state.sessionId` underneath
+  the in-flight status poll, so the real approved charge was never polled, never
+  spent on a label and never refunded, while a fresh payment form went in front
+  of an already-charged buyer. Initialization and submit are now tracked as
+  explicit lifecycle state; nothing may re-mint a session once a submit has been
+  observed.
+
+- **A payment that was approved just after the charge window closed took the
+  money and refused the label** (2026-08-12) — `purchase-label` enforced the
+  30-minute window *before* verifying the payment, so a card submitted at 29:40
+  whose issuer challenge completed at 30:20 got `410 expired` with no refund
+  path and a "Start over" button that charged again. The window now gates stale
+  **unpaid** sessions only: a session whose charge a fresh server-side
+  verification proves is approved with a liability shift is bought regardless of
+  the window. The repricing guard and the atomic idempotency claim are unchanged.
+
+- **`SHIPKIT_CORS_ORIGINS=*` authorized Hosted Fields token minting for any
+  origin** (2026-08-12) — see the rail's entry above. It now fails closed.
 
 - **Hosted Fields token minting parsed the wrong response key** (2026-08-12) —
   `LiftedPaymentsClient.hostedFieldsToken` read `accessToken`/`token`, but the
@@ -158,6 +202,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   duplicate-suspected reason) instead of the bare status code.
 
 ### Changed
+
+- **`docs/managed.md` no longer claims per-key origin pinning** (2026-08-12) —
+  embedding origins are pinned **per deployment** (`SHIPKIT_CORS_ORIGINS`); no
+  per-key origin mechanism exists. On a shared managed edge the allowlist is the
+  union of every tenant's domains, and the docs now say so.
 
 - **Hosted-form path verified** — `/api/gateway/hosted-form` is now the
   verified default creation path per the gateway contract; the `UNVERIFIED`

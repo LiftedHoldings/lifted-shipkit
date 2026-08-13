@@ -333,10 +333,22 @@
 
     // Event registry. Init-time callbacks (onQuote/onPurchase/onError) are just
     // the first-registered handler for each event; `.on(event, fn)` adds more.
-    this.handlers = { quote: [], purchase: [], error: [] };
+    this.handlers = { quote: [], purchase: [], error: [], cardEntryFallback: [] };
     // Hosted Fields SDK instance + the listeners it was bound with (opt-in rail).
+    // `_hf` is ONLY ever used for the optional destroy() call — never as a
+    // "did the fields start" signal, because the SDK's return value is not part of
+    // its documented contract. The two booleans below are that signal.
     this._hf = null;
     this._hfListeners = [];
+    // True once HostedFields.create() returned without throwing: before this, a
+    // reported error is a start-up failure and the hosted form is the right
+    // recovery; after it, the buyer has a working card form to keep.
+    this._hfStarted = false;
+    // True once the card has been handed to the gateway (submit/3-D Secure begun).
+    // PAST THIS POINT A CHARGE MAY EXIST, so nothing may re-mint a payment session
+    // or replace state.sessionId — doing so silently repoints the in-flight status
+    // poll at a new UNPAID session and charges the buyer a second time.
+    this._hfSubmitted = false;
     if (typeof config.onQuote === 'function') this.handlers.quote.push(config.onQuote);
     if (typeof config.onPurchase === 'function') this.handlers.purchase.push(config.onPurchase);
     if (typeof config.onError === 'function') this.handlers.error.push(config.onError);
@@ -371,11 +383,15 @@
    * of times per event. Handlers registered here fire alongside the init-time
    * `onQuote`/`onPurchase`/`onError` callbacks.
    *
-   * @param {'quote'|'purchase'|'error'} event  Event name.
+   * @param {'quote'|'purchase'|'error'|'cardEntryFallback'} event  Event name.
    * @param {Function} handler                  Called with the event payload:
    *   `quote`    → `{ shipmentId:string, rates:Rate[] }`
    *   `purchase` → `Label` (`{ labelUrl, qrCodeUrl, trackingCode, carrier, service }`)
    *   `error`    → `ShipKitError` (has `.stage` and `.detail`).
+   *   `cardEntryFallback` → `ShipKitError` — `cardEntry:'hosted-fields'` could not
+   *     run and the widget dropped to the hosted form. NOT fatal to this buyer on a
+   *     normal terminal, but on a terminal that FORCES 3-D Secure the hosted form
+   *     cannot complete, so treat this as an alert worth paging on.
    * @returns {Widget} this (for chaining).
    */
   Widget.prototype.on = function (event, handler) {
@@ -723,13 +739,20 @@
     // Opt-in card-entry rail. `cardEntry:'hosted-fields'` asks the server for an
     // in-page fields session instead; ANY failure there (an older backend with no
     // such route, an unconfigured gateway, a refused origin) falls back to the
-    // hosted form, so turning the option on can never strand a buyer.
+    // hosted form.
+    //
+    // The fallback is REPORTED, not silent. On a terminal that forces 3-D Secure
+    // the hosted form cannot complete — which is the whole reason this rail
+    // exists — so a merchant who is only told in the console learns about a
+    // misconfiguration when sales stop. `cardEntryFallback` carries the server's
+    // own 400/403 message.
     var session;
     if (wantsHostedFields(this.config)) {
       session = this.api.generateHostedFields(payload).catch(function (err) {
         if (typeof window !== 'undefined' && window.console) {
           console.warn('[ShipKit] Hosted Fields unavailable, using the hosted form:', err.message);
         }
+        self.emit('cardEntryFallback', err);
         return self.api.generatePaymentForm(payload);
       });
     } else {
@@ -946,6 +969,9 @@
   Widget.prototype.renderHostedFields = function (res, hf) {
     var self = this;
     this.teardownHostedFields();
+    // A fresh rail attempt: no fields up, nothing submitted on this session yet.
+    this._hfStarted = false;
+    this._hfSubmitted = false;
 
     var errNodes = {};
     var grid = el('div', { class: 'sk__hf' }, HF_FIELDS.map(function (f) {
@@ -1026,6 +1052,10 @@
         shipping: hostedFieldsShipping(self.state.to) || undefined,
         styles: hostedFieldsStyles()
       });
+      // create() RETURNING is the proof the fields started — not what it returned.
+      // The SDK's return value is undocumented, and reading truthiness off it made
+      // every later error look like a start-up failure.
+      self._hfStarted = true;
       setStatusText(status, 'Enter your card details to pay ' + money(hf.amount, hf.currency) + '.');
     }).catch(function (err) {
       self.hostedFieldsFallback(res, err);
@@ -1036,16 +1066,38 @@
    * Hosted Fields could not start (blocked by the host page's CSP, an SDK error,
    * an origin mismatch). Recover onto the hosted form rather than dead-ending the
    * buyer: use the session's own `form_url` when it carries one, otherwise open a
-   * fresh hosted-form session for the same rate. Nothing was charged on the
-   * abandoned session, so replacing it is safe.
+   * fresh hosted-form session for the same rate.
+   *
+   * SAFE ONLY BEFORE A SUBMIT. Replacing the session is safe precisely because
+   * nothing was charged on the abandoned one; once the card has gone to the
+   * gateway that is no longer true, so a post-submit call refuses to re-mint and
+   * reports in place instead. Re-minting there would repoint the in-flight status
+   * poll at a new UNPAID session, orphan the real charge, and put a second payment
+   * form in front of a buyer who has already paid.
    */
   Widget.prototype.hostedFieldsFallback = function (res, err) {
     var self = this;
     if (this._cancelled || this.destroyed) return;
+    if (this._hfSubmitted) {
+      // Backstop, and deliberately SILENT to the buyer: the status poll is already
+      // running and it is the only thing entitled to decide this payment's outcome
+      // (it ends in a label, a decline, or its own timeout message). Re-framing
+      // here would tear down a poll that may be one tick from a bought label, over
+      // an error that is often just a teardown blip.
+      if (typeof window !== 'undefined' && window.console) {
+        console.warn('[ShipKit] Hosted Fields error after submit; leaving the ' +
+          'status poll to decide, not re-opening a session:', err && err.message);
+      }
+      return;
+    }
     this.teardownHostedFields();
     if (typeof window !== 'undefined' && window.console) {
       console.warn('[ShipKit] Hosted Fields could not start:', err && err.message);
     }
+    // Tell the integrator the opt-in rail stopped working. Silently degrading is
+    // how a forced-3-D-Secure merchant discovers a misconfiguration by watching
+    // sales stop: on those terminals the hosted form cannot complete at all.
+    this.emit('cardEntryFallback', err);
     if (res && res.form_url && isFramableFormUrl(res.form_url)) {
       return this.renderHostedForm(res);
     }
@@ -1114,6 +1166,29 @@
 
     this._hfListeners = [];
 
+    // A CSP that allows the gateway as script-src but NOT frame-src loads the SDK
+    // fine and then blocks every field iframe, leaving four empty boxes and no
+    // error — the script 'error' event only ever catches a blocked script. The
+    // browser's own violation report is the reliable signal (a blocked iframe is
+    // still in the DOM, with a contentWindow and a size, so probing the elements
+    // proves nothing). Scoped tightly: frame-src only, the GATEWAY's host only, and
+    // never after a submit, so an unrelated blocked frame on the host page cannot
+    // tear down a working card form.
+    var gatewayHost = originHost(hf.scriptUrl);
+    var onCspViolation = function (ev) {
+      if (self._cancelled || self.destroyed || self._hfSubmitted) return;
+      var directive = String((ev && (ev.effectiveDirective || ev.violatedDirective)) || '');
+      if (directive.split(' ')[0] !== 'frame-src') return;
+      if (!gatewayHost || originHost(ev.blockedURI) !== gatewayHost) return;
+      self.hostedFieldsFallback(res, ShipKitError(
+        'This page\'s Content-Security-Policy blocks the card fields (frame-src ' +
+        gatewayHost + ').', 'payment', { blockedURI: ev.blockedURI }));
+    };
+    document.addEventListener('securitypolicyviolation', onCspViolation);
+    this._hfListeners.push({
+      target: document, type: 'securitypolicyviolation', fn: onCspViolation
+    });
+
     on('hostedFields.ready', function () {
       setStatusText(status, 'Enter your card details to pay ' + money(hf.amount, hf.currency) + '.');
     });
@@ -1134,20 +1209,26 @@
     // BEFORE the fields come up this is a start-up failure and the hosted form is
     // the right recovery. AFTER they are up, falling back would throw away a
     // working card form over what may be a recoverable per-attempt error — so
-    // surface the message and leave the buyer where they are.
+    // surface the message and leave the buyer where they are. The test is
+    // `_hfStarted`, an explicit flag: branching on whether the SDK returned an
+    // object inverted this whole decision on any SDK that returns undefined.
     on('hostedFields.error', function (d) {
       var message = d.message || 'The secure card fields reported an error.';
-      if (!self._hf) {
+      if (!self._hfStarted) {
         return self.hostedFieldsFallback(res, ShipKitError(message, 'payment', d));
       }
       setStatusText(status, message);
     });
 
+    // From here the card is with the gateway: a charge may exist, so the session
+    // is frozen (see hostedFieldsFallback).
     on('submit.processing', function () {
+      self._hfSubmitted = true;
       setStatusText(status, 'Contacting your bank…');
     });
 
     on('3ds.start', function () {
+      self._hfSubmitted = true;
       setStatusText(status, 'Authenticating with your bank…');
     });
 
@@ -1161,6 +1242,7 @@
     });
 
     on('submit.result', function (d) {
+      self._hfSubmitted = true;
       if (d.result !== true) {
         return fail(ShipKitError('Payment was declined.', 'payment', d),
           'Your card was declined or authentication failed. Please try another card.');
@@ -1185,6 +1267,10 @@
       catch (e) { if (typeof window !== 'undefined' && window.console) console.warn('[ShipKit] Hosted Fields teardown threw:', e); }
     }
     this._hf = null;
+    // The fields are gone. `_hfSubmitted` is deliberately NOT cleared here: it
+    // records that a charge may exist, which a teardown does not undo. Only
+    // starting a brand-new payment (renderHostedFields) clears it.
+    this._hfStarted = false;
   };
 
   /** True when this deployment opted into the Hosted Fields card-entry rail. */
@@ -1368,6 +1454,20 @@
   // get an opaque origin (fully sandboxed); http(s) must be CROSS-origin so the
   // allow-scripts+allow-same-origin sandbox stays a real boundary; active schemes
   // (javascript:, etc.) and same-origin http(s) are refused. See finding #7.
+  /**
+   * The `host[:port]` of a URL, or null when it is not a parseable absolute-ish
+   * URL. Used to decide whether a CSP violation report names the payment gateway.
+   * A CSP `blockedURI` can arrive as a bare origin, a full URL, or a keyword like
+   * "inline" — all three go through the same parse, and the keywords fall out as
+   * null rather than matching anything.
+   */
+  function originHost(raw) {
+    if (!raw) return null;
+    try {
+      return new URL(raw, (typeof window !== 'undefined' ? window.location.href : undefined)).host || null;
+    } catch (e) { return null; }
+  }
+
   function isFramableFormUrl(raw) {
     var u;
     try { u = new URL(raw, (typeof window !== 'undefined' ? window.location.href : undefined)); }

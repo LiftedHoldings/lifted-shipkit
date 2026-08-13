@@ -124,6 +124,13 @@ const widget = ShipKit.init({
 
 A `Rate` is `{ id, carrier, service, rate, currency, delivery_days }`.
 
+One more event has no `on…` init shorthand and is only reachable through
+`widget.on(...)`:
+
+| Event | Payload | Fired when |
+|---|---|---|
+| `cardEntryFallback` | `ShipKitError` (`.stage`, `.message`, `.detail`) | `cardEntry: 'hosted-fields'` could not run and the widget dropped to the hosted form. See [Card entry: Hosted Fields](#card-entry-hosted-fields-opt-in) — on a terminal that forces 3-D Secure this is an outage, not a graceful degrade. |
+
 ## Instance methods
 
 `ShipKit.init(...)` returns the widget instance. It exposes:
@@ -131,7 +138,8 @@ A `Rate` is `{ id, carrier, service, rate, currency, delivery_days }`.
 ```js
 const widget = ShipKit.init({ mount: '#ship', endpoint: '/api' });
 
-widget.on('purchase', handler);   // subscribe to an event: 'quote' | 'purchase' | 'error'
+// subscribe: 'quote' | 'purchase' | 'error' | 'cardEntryFallback'
+widget.on('purchase', handler);
 widget.destroy();                 // unmount, remove listeners, and release the mount node
 ```
 
@@ -359,16 +367,26 @@ event never buys anything.
 - **Your page must be served over HTTPS** (loopback `http://127.0.0.1:<port>` /
   `http://localhost:<port>` is accepted for local development). The minted token is bound to
   your exact `window.location.origin`.
-- **Pin `SHIPKIT_CORS_ORIGINS`** to the origins that may embed the fields. The default `*`
-  lets any origin mint against your terminal — fine for local development, not for
-  production. An origin outside the list is refused with `403`.
-- **Your CSP must allow the gateway** as a `script-src` and `frame-src` host. If it does
-  not, the SDK will not load — the widget detects that and **falls back to the hosted form**
-  rather than showing empty boxes.
+- **Pin `SHIPKIT_CORS_ORIGINS`** to the origins that may embed the fields. This is
+  **required** for the rail: the mint binds no amount, so an origin allowlist is the only
+  thing stopping someone who lifts your publishable key — which is public by design — from
+  running arbitrary-amount 3-D Secure charges on your terminal. The default `*` therefore
+  **fails closed here**: it mints for the deployment's own `SHIPKIT_BASE_URL` origin only,
+  whatever it may allow for ordinary CORS. Any other origin is refused with `403`.
+- **Your CSP must allow the gateway** as a `script-src` and `frame-src` host. A blocked
+  script is caught by its load error; a blocked `frame-src` is caught from the browser's
+  own CSP violation report. Either way the widget **falls back to the hosted form** rather
+  than showing empty boxes.
 
 Every failure mode degrades to the hosted form: an older backend with no such route, an
-unconfigured gateway, a refused origin, a blocked script. Turning the option on cannot
-strand a buyer.
+unconfigured gateway, a refused origin, a blocked script, a blocked frame. Each one fires
+the widget's **`cardEntryFallback`** event carrying the underlying error — subscribe to it.
+
+> **The fallback is not a recovery on every terminal.** The hosted form's forced 3-D Secure
+> fails platform-side at submit, which is the reason this rail exists. If your terminal
+> **forces** 3-D Secure, a buyer who falls back cannot pay: treat `cardEntryFallback` as an
+> alert, not a note. On terminals where 3-D Secure is optional the fallback completes
+> normally.
 
 **Building it yourself?** Call the endpoint with the buyer's browser `Origin`:
 

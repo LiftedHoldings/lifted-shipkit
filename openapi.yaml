@@ -289,6 +289,14 @@ paths:
         taken from the request's `Origin` — never from the body. A missing or
         malformed `Origin` is a `400`; an origin outside the deployment's
         `SHIPKIT_CORS_ORIGINS` allowlist is a `403`.
+
+        **`SHIPKIT_CORS_ORIGINS` must be pinned to use this endpoint.** The mint
+        binds no amount - Hosted Fields takes it in the browser - so the origin
+        allowlist is the only server-side gate on a credential that authorizes a
+        card charge, and a publishable key is public by design. The default `*`
+        therefore **fails closed here** and mints only for the deployment's own
+        `SHIPKIT_BASE_URL` origin, even where it still means "any origin" for
+        ordinary CORS.
       operationId: createHostedFieldsSession
       parameters:
         - name: Origin
@@ -388,7 +396,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "410":
-          description: The payment session has expired (past its charge window).
+          description: >-
+            The payment session expired UNPAID (past its charge window). A session
+            whose card a fresh gateway verification proves is charged is still
+            bought after the window closes - the window kills stale unpaid
+            sessions, it never strands a paid buyer without a label.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

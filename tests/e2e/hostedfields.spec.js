@@ -86,7 +86,7 @@ test.describe('ShipKit widget — Hosted Fields card entry', () => {
     // 7.36 + 12%/50c markup = 8.74 — the SERVER's number, echoed straight
     // through. The widget never computes or sends an amount.
     expect(created.amount).toBe('8.74');
-    expect(created.externalId).toMatch(/^shipkit-\d+-sess_hf_/);
+    expect(created.externalId).toMatch(/^shipkit-hf-\d+-sess_hf_/);
     expect(created.externalId.length).toBeLessThanOrEqual(64);
     expect(created.fieldNames).toEqual(
       ['cardCvv', 'cardExpiration', 'cardHolderName', 'cardNumber', 'submit']
@@ -160,6 +160,116 @@ test.describe('ShipKit widget — Hosted Fields card entry', () => {
 
     // The hosted form still ends in a bought label after the approved poll.
     await expect(page.locator('.sk__track')).toContainText('9400 1000 0000 8765 4321 00');
+    expect(pageErrors, pageErrors.join('\n')).toEqual([]);
+  });
+
+  // The rail's worst failure is not "the buyer cannot pay" — it is "the buyer
+  // pays twice". Re-minting a payment session repoints the IN-FLIGHT status poll
+  // (which re-reads state.sessionId every tick) at a fresh UNPAID session, so the
+  // real charge is never polled, never spent on a label and never refunded, while
+  // a second card form goes in front of an already-charged buyer.
+  test('an SDK that returns nothing from create() never re-mints a session over a charge', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(HARNESS_URL);
+    await page.evaluate(() => {
+      // The return value of create() is NOT part of the verified contract.
+      window.__hfCreateReturnsUndefined = true;
+      window.__initWidget({ cardEntry: 'hosted-fields' });
+    });
+    await fillAddressAndContinue(page);
+
+    // The fields came up regardless of what create() returned.
+    await expect(page.locator('.sk__hf-slot iframe')).toHaveCount(4);
+    const paidSession = await page.evaluate(() => window.__widget.state.sessionId);
+    expect(paidSession).toBeTruthy();
+
+    // --- 1. Mid-entry error: keep the working card form, report in place ----
+    await page.evaluate(() => window.__hfError('Check the card number.'));
+    await expect(page.locator('.sk__status')).toContainText('Check the card number.');
+    // Still the SAME rail, the SAME session, and no hosted-form session opened.
+    await expect(page.locator('.sk__hf-slot iframe')).toHaveCount(4);
+    expect(await page.evaluate(() => window.__formSessionCalls)).toBe(0);
+    expect(await page.evaluate(() => window.__widget.state.sessionId)).toBe(paidSession);
+
+    // --- 2. Post-submit error: the card is charged; freeze the session ------
+    await page.locator('[data-hf-submit]').click();
+    // Arrives while the first (pending) poll is still in flight.
+    await page.evaluate(() => window.__hfError('Field teardown failed.'));
+
+    // The poll stayed on the CHARGED session and bought exactly one label.
+    await expect(page.locator('.sk__track')).toContainText('9400 1000 0000 8765 4321 00');
+    expect(await page.evaluate(() => window.__widget.state.sessionId)).toBe(paidSession);
+    expect(await page.evaluate(() => window.__formSessionCalls)).toBe(0);
+    expect(await page.evaluate(() => window.__hfSessionCalls)).toBe(1);
+    expect(await page.evaluate(() => window.__purchaseCalls)).toBe(1);
+    // No second payment form was ever put in front of the buyer.
+    await expect(page.locator('iframe.sk__iframe')).toHaveCount(0);
+
+    expect(pageErrors, pageErrors.join('\n')).toEqual([]);
+  });
+
+  // A CSP allowing the gateway as script-src but not frame-src loads the SDK and
+  // then blocks every field iframe. The script 'error' event cannot see that, and
+  // a blocked iframe is still in the DOM with a size and a contentWindow — so the
+  // browser's own violation report is the only reliable signal.
+  test('a CSP that blocks the gateway frames is detected and recovers onto the hosted form', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(HARNESS_URL);
+    await page.evaluate(() => window.__initWidget({ cardEntry: 'hosted-fields' }));
+    await fillAddressAndContinue(page);
+    await expect(page.locator('.sk__hf-slot iframe')).toHaveCount(4);
+
+    // An unrelated blocked frame must NOT tear down a working card form.
+    await page.evaluate(() => window.__cspBlockFrame('https://ads.example/pixel.html'));
+    await expect(page.locator('.sk__hf-slot iframe')).toHaveCount(4);
+    expect(await page.evaluate(() => window.__formSessionCalls)).toBe(0);
+
+    // The GATEWAY's frames being blocked is the real thing.
+    await page.evaluate(() => window.__cspBlockFrame('https://localhost/gateway/hosted-fields'));
+
+    await expect(page.locator('iframe.sk__iframe')).toHaveAttribute(
+      'title',
+      '3-D Secure card payment'
+    );
+    await expect(page.locator('.sk__hf-slot')).toHaveCount(0);
+    const fellBack = await page.evaluate(() => window.__capture.onEvtCardEntryFallback);
+    expect(fellBack.length).toBe(1);
+    expect(fellBack[0].message).toContain('Content-Security-Policy');
+    // The recovery still completes on the hosted form.
+    await expect(page.locator('.sk__track')).toContainText('9400 1000 0000 8765 4321 00');
+    expect(pageErrors, pageErrors.join('\n')).toEqual([]);
+  });
+
+  // Silently degrading is how a forced-3-D-Secure merchant learns about a
+  // misconfiguration by watching sales stop: on those terminals the hosted form
+  // cannot complete at all, so the fallback has to be announced, not logged.
+  test('a refused hosted-fields session tells the merchant through cardEntryFallback', async ({ page }) => {
+    const pageErrors = [];
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(HARNESS_URL);
+    await page.evaluate(() => {
+      // Stand in for a 403 from an unpinned SHIPKIT_CORS_ORIGINS, or an older
+      // backend with no such route: either way the server refuses the session.
+      window.__noHostedFields = true;
+      window.__initWidget({ cardEntry: 'hosted-fields' });
+    });
+    await fillAddressAndContinue(page);
+
+    await expect(page.locator('iframe.sk__iframe')).toHaveAttribute(
+      'title',
+      '3-D Secure card payment'
+    );
+    const fellBack = await page.evaluate(() => window.__capture.onEvtCardEntryFallback);
+    expect(fellBack.length).toBe(1);
+    expect(fellBack[0].stage).toBe('http');
+    // Falling back is not an error for THIS buyer, so the error channel stays
+    // quiet — `cardEntryFallback` is the channel that must not.
+    expect(await page.evaluate(() => window.__capture.onError)).toEqual([]);
     expect(pageErrors, pageErrors.join('\n')).toEqual([]);
   });
 
