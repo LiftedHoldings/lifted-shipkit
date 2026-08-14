@@ -165,6 +165,14 @@
     return this.request('POST', '/payment/session', payload);
   };
 
+  // Opt-in Hosted Fields rail: the server mints a short-lived, ORIGIN-BOUND card
+  // token and returns the SDK's asset URL, so the card fields render in-page as
+  // gateway-owned iframes instead of a redirect to a hosted form. Same request
+  // shape, same server-computed amount, same session id — only card entry differs.
+  ApiClient.prototype.generateHostedFields = function (payload) {
+    return this.request('POST', '/payment/hosted-fields/session', payload);
+  };
+
   ApiClient.prototype.paymentStatus = function (sessionId) {
     return this.request('GET', '/payment/status/' + encodeURIComponent(sessionId));
   };
@@ -282,7 +290,18 @@
       '.sk__sr{position:absolute; width:1px; height:1px; padding:0; margin:-1px;',
       '  overflow:hidden; clip:rect(0,0,0,0); border:0;}',
       '@media (max-width:480px){.sk__grid{grid-template-columns:1fr;}}',
-      '@media (prefers-reduced-motion:reduce){.sk__spin{animation:none;}}'
+      '@media (prefers-reduced-motion:reduce){.sk__spin{animation:none;}}',
+      // Hosted Fields card entry. Each .sk__hf-slot hosts a cross-origin iframe
+      // owned by the gateway, so it is styled as a box, never as an <input>.
+      '.sk__hf{display:grid; grid-template-columns:1fr 1fr; gap:12px;}',
+      '.sk__hf-field{display:flex; flex-direction:column; gap:6px; min-width:0;}',
+      '.sk__hf-field--full{grid-column:1 / -1;}',
+      '.sk__hf-slot{min-height:42px; padding:4px 10px; background:var(--sk-surface);',
+      '  border:1px solid var(--sk-border); border-radius:var(--sk-radius-sm);}',
+      '.sk__hf-slot iframe{width:100%; height:34px; border:0; display:block;}',
+      '.sk__hf-slot--submit{border:0; background:transparent; padding:0; min-height:0;}',
+      '.sk__hf-slot--submit iframe{height:44px;}',
+      '@media (max-width:480px){.sk__hf{grid-template-columns:1fr;}}'
     ].join('\n');
     document.head.appendChild(el('style', { id: STYLE_ID, text: css }));
   }
@@ -314,7 +333,22 @@
 
     // Event registry. Init-time callbacks (onQuote/onPurchase/onError) are just
     // the first-registered handler for each event; `.on(event, fn)` adds more.
-    this.handlers = { quote: [], purchase: [], error: [] };
+    this.handlers = { quote: [], purchase: [], error: [], cardEntryFallback: [] };
+    // Hosted Fields SDK instance + the listeners it was bound with (opt-in rail).
+    // `_hf` is ONLY ever used for the optional destroy() call — never as a
+    // "did the fields start" signal, because the SDK's return value is not part of
+    // its documented contract. The two booleans below are that signal.
+    this._hf = null;
+    this._hfListeners = [];
+    // True once HostedFields.create() returned without throwing: before this, a
+    // reported error is a start-up failure and the hosted form is the right
+    // recovery; after it, the buyer has a working card form to keep.
+    this._hfStarted = false;
+    // True once the card has been handed to the gateway (submit/3-D Secure begun).
+    // PAST THIS POINT A CHARGE MAY EXIST, so nothing may re-mint a payment session
+    // or replace state.sessionId — doing so silently repoints the in-flight status
+    // poll at a new UNPAID session and charges the buyer a second time.
+    this._hfSubmitted = false;
     if (typeof config.onQuote === 'function') this.handlers.quote.push(config.onQuote);
     if (typeof config.onPurchase === 'function') this.handlers.purchase.push(config.onPurchase);
     if (typeof config.onError === 'function') this.handlers.error.push(config.onError);
@@ -349,11 +383,15 @@
    * of times per event. Handlers registered here fire alongside the init-time
    * `onQuote`/`onPurchase`/`onError` callbacks.
    *
-   * @param {'quote'|'purchase'|'error'} event  Event name.
+   * @param {'quote'|'purchase'|'error'|'cardEntryFallback'} event  Event name.
    * @param {Function} handler                  Called with the event payload:
    *   `quote`    → `{ shipmentId:string, rates:Rate[] }`
    *   `purchase` → `Label` (`{ labelUrl, qrCodeUrl, trackingCode, carrier, service }`)
    *   `error`    → `ShipKitError` (has `.stage` and `.detail`).
+   *   `cardEntryFallback` → `ShipKitError` — `cardEntry:'hosted-fields'` could not
+   *     run and the widget dropped to the hosted form. NOT fatal to this buyer on a
+   *     normal terminal, but on a terminal that FORCES 3-D Secure the hosted form
+   *     cannot complete, so treat this as an alert worth paging on.
    * @returns {Widget} this (for chaining).
    */
   Widget.prototype.on = function (event, handler) {
@@ -382,6 +420,9 @@
   Widget.prototype.destroy = function () {
     this.destroyed = true;
     this._cancelled = true; // halts pollPayment on its next tick
+    // Emptying the mount orphans the gateway's field iframes but leaves their
+    // document-level listeners bound, so tear the SDK down explicitly first.
+    this.teardownHostedFields();
     if (this.mount) this.mount.innerHTML = '';
     this.root = null;
     this.handlers = { quote: [], purchase: [], error: [] };
@@ -693,10 +734,32 @@
     // POST /api/payment/session { shipment_id, rate_id } → { session_id, form_url,
     // amount, currency, expires_at } (§2). The amount is SERVER-COMPUTED from the
     // rate + markup; any client-sent amount is ignored, so we never send one.
-    this.api.generatePaymentForm({
-      shipment_id: this.state.shipmentId,
-      rate_id: rate.id
-    }).then(function (res) {
+    var payload = { shipment_id: this.state.shipmentId, rate_id: rate.id };
+
+    // Opt-in card-entry rail. `cardEntry:'hosted-fields'` asks the server for an
+    // in-page fields session instead; ANY failure there (an older backend with no
+    // such route, an unconfigured gateway, a refused origin) falls back to the
+    // hosted form.
+    //
+    // The fallback is REPORTED, not silent. On a terminal that forces 3-D Secure
+    // the hosted form cannot complete — which is the whole reason this rail
+    // exists — so a merchant who is only told in the console learns about a
+    // misconfiguration when sales stop. `cardEntryFallback` carries the server's
+    // own 400/403 message.
+    var session;
+    if (wantsHostedFields(this.config)) {
+      session = this.api.generateHostedFields(payload).catch(function (err) {
+        if (typeof window !== 'undefined' && window.console) {
+          console.warn('[ShipKit] Hosted Fields unavailable, using the hosted form:', err.message);
+        }
+        self.emit('cardEntryFallback', err);
+        return self.api.generatePaymentForm(payload);
+      });
+    } else {
+      session = this.api.generatePaymentForm(payload);
+    }
+
+    session.then(function (res) {
       self.state.sessionId = res.session_id;
       if (!self.state.sessionId) throw ShipKitError('Payment session was not created.', 'payment', res);
       self.renderPayment(res);
@@ -707,7 +770,19 @@
     });
   };
 
+  /**
+   * Step 3 dispatch. A session carrying Hosted Fields data renders the in-page
+   * card fields; anything else takes the original hosted-form iframe path,
+   * unchanged. Keeping the decision here means startPayment, pollPayment and
+   * buyLabel need no knowledge of which rail is in use.
+   */
   Widget.prototype.renderPayment = function (formRes) {
+    var hf = hostedFieldsPayload(formRes);
+    if (hf) return this.renderHostedFields(formRes, hf);
+    return this.renderHostedForm(formRes);
+  };
+
+  Widget.prototype.renderHostedForm = function (formRes) {
     var self = this;
 
     var frame = el('iframe', {
@@ -763,6 +838,459 @@
     this._cancelled = false;
     this.pollPayment(status);
   };
+
+  // --- Step 3b: Hosted Fields card entry (opt-in) ------------------------------
+  //
+  // WHY this rail exists: the hosted FORM with forced 3-D Secure fails
+  // platform-side at submit ("could not validate jwt token") and never issues the
+  // 3-D Secure check, so a merchant on a forced-3DS terminal cannot complete a
+  // payment through it. Hosted Fields runs the same forced 3-D Secure in-page
+  // against a short-lived, origin-bound token instead.
+  //
+  // Card data still never touches this page: every field below is a cross-origin
+  // iframe owned by the gateway. This widget only positions the boxes and listens
+  // for the SDK's events — and the label is STILL only bought after the SERVER
+  // reports approved + a liability shift, exactly as on the hosted-form rail.
+
+  // The SDK's field names are a fixed contract — these five strings, spelled
+  // exactly like this. Values are the DOM ids the widget renders for them.
+  var HF_FIELDS = [
+    { name: 'cardHolderName', id: 'sk-hf-name', label: 'Name on card', full: true },
+    { name: 'cardNumber', id: 'sk-hf-number', label: 'Card number', full: true },
+    { name: 'cardExpiration', id: 'sk-hf-exp', label: 'Expiry (MM/YY)', full: false },
+    { name: 'cardCvv', id: 'sk-hf-cvv', label: 'Security code', full: false }
+  ];
+  var HF_SUBMIT_ID = 'sk-hf-submit';
+
+  /**
+   * Read the Hosted Fields half of a payment-session response, or null when this
+   * session is a hosted-form one. Returning null is what preserves the original
+   * iframe path byte-for-byte for every existing backend — a response with no
+   * `access_token` simply never reaches this rail.
+   *
+   * Every field the SDK needs must be present AND the script URL must survive the
+   * loadable-URL gate; a half-populated payload falls back rather than rendering
+   * five empty boxes.
+   */
+  function hostedFieldsPayload(res) {
+    if (!res || !res.access_token || !res.script_url) return null;
+    if (!res.external_id || !res.amount) return null;
+    if (!isLoadableScriptUrl(res.script_url)) return null;
+    return {
+      token: res.access_token,
+      scriptUrl: res.script_url,
+      externalId: res.external_id,
+      amount: res.amount,
+      currency: res.currency || 'USD',
+      domain: res.domain || null
+    };
+  }
+
+  /**
+   * Gate a SERVER-supplied URL before it becomes a <script src>. That is code
+   * execution in the host page, so the bar is higher than for an iframe: https
+   * only, with loopback http allowed so a local development server can load a
+   * sandbox SDK. `javascript:`, `data:` and every other scheme are refused.
+   */
+  function isLoadableScriptUrl(raw) {
+    var u;
+    try { u = new URL(raw, (typeof window !== 'undefined' ? window.location.href : undefined)); }
+    catch (e) { return false; }
+    if (u.protocol === 'https:') return true;
+    if (u.protocol !== 'http:') return false;
+    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  }
+
+  // Load the SDK only if the page does not already have it. A merchant may
+  // include it themselves, and two widgets on one page must not inject it twice.
+  function ensureHostedFieldsSdk(src) {
+    if (typeof window !== 'undefined' && window.HostedFields &&
+      typeof window.HostedFields.create === 'function') {
+      return Promise.resolve();
+    }
+    return loadScript(src);
+  }
+
+  // Promise-per-src script loader. A FAILED load is evicted from the cache so a
+  // retry can attempt it again, and rejects so the caller can fall back (a host
+  // page with `script-src 'self'` will land here, not on five empty boxes).
+  var scriptPromises = {};
+  function loadScript(src) {
+    if (scriptPromises[src]) return scriptPromises[src];
+    scriptPromises[src] = new Promise(function (resolve, reject) {
+      var tag = el('script', { src: src, async: true });
+      tag.addEventListener('load', function () { resolve(); });
+      tag.addEventListener('error', function () {
+        delete scriptPromises[src];
+        if (tag.parentNode) tag.parentNode.removeChild(tag);
+        reject(ShipKitError('Could not load the secure card fields.', 'payment', { src: src }));
+      });
+      document.head.appendChild(tag);
+    });
+    return scriptPromises[src];
+  }
+
+  /**
+   * The 3-D Secure address block. The gateway treats `shipping` AS the billing
+   * address for authentication, so the buyer's verified ship-to is exactly the
+   * right thing to send. Omitted entirely when incomplete — a partial address
+   * fails authentication more often than none at all, and the SDK asks for one
+   * explicitly via `hostedFields.shippingRequired` when it needs it.
+   */
+  function hostedFieldsShipping(to) {
+    if (!to || !to.street1 || !to.zip) return null;
+    return {
+      address1: to.street1,
+      city: to.city || '',
+      state: to.state || '',
+      zip: to.zip,
+      country: to.country || 'US'
+    };
+  }
+
+  // Field styling handed to the SDK, which applies it INSIDE its own iframes
+  // (this page's stylesheet cannot reach across the origin boundary).
+  function hostedFieldsStyles() {
+    return {
+      input: {
+        'font-family': 'ui-sans-serif,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif',
+        'font-size': '14px',
+        'color': '#EFF3F9',
+        'background': 'transparent',
+        'border': '0',
+        'width': '100%',
+        'height': '34px'
+      },
+      'input::placeholder': { color: '#6B7C9C' },
+      'input:focus': { outline: 'none' }
+    };
+  }
+
+  Widget.prototype.renderHostedFields = function (res, hf) {
+    var self = this;
+    this.teardownHostedFields();
+    // A fresh rail attempt: no fields up, nothing submitted on this session yet.
+    this._hfStarted = false;
+    this._hfSubmitted = false;
+
+    var errNodes = {};
+    var grid = el('div', { class: 'sk__hf' }, HF_FIELDS.map(function (f) {
+      var errId = f.id + '-err';
+      var err = el('div', { class: 'sk__err', id: errId, 'aria-live': 'polite' });
+      errNodes[f.name] = err;
+      return el('div', {
+        class: 'sk__hf-field' + (f.full ? ' sk__hf-field--full' : '')
+      }, [
+        el('div', { class: 'sk__label', id: f.id + '-label', text: f.label }),
+        // The gateway owns the control inside this box, so it cannot be a <label
+        // for=…> pair; a labelled group is the accessible equivalent.
+        el('div', {
+          class: 'sk__hf-slot', id: f.id, role: 'group',
+          'aria-labelledby': f.id + '-label', 'aria-describedby': errId
+        }),
+        err
+      ]);
+    }));
+
+    var submitSlot = el('div', {
+      class: 'sk__hf-slot sk__hf-slot--submit', id: HF_SUBMIT_ID,
+      role: 'group', 'aria-label': 'Pay ' + money(hf.amount, hf.currency)
+    });
+
+    var status = el('div', { class: 'sk__status', 'aria-live': 'polite' }, [
+      el('span', { class: 'sk__spin', 'aria-hidden': 'true' }),
+      el('span', { text: 'Loading the secure card fields…' })
+    ]);
+
+    var back = el('button', { type: 'button', class: 'sk__btn sk__btn--ghost' }, ['Cancel']);
+    back.addEventListener('click', function () {
+      self._cancelled = true;
+      self.teardownHostedFields();
+      self.renderRates();
+    });
+
+    this.frame(2, [
+      el('div', { class: 'sk__note' }, [
+        shieldIcon(),
+        el('div', {}, [
+          el('strong', { text: 'Enter your card below. ' }),
+          'Your bank may ask you to confirm this purchase. Card data is handled by ' +
+          'Lifted Payments — it never touches this page or your server.'
+        ])
+      ]),
+      grid,
+      submitSlot,
+      status,
+      el('div', { class: 'sk__actions' }, [back])
+    ]);
+
+    this._cancelled = false;
+    this.bindHostedFieldsEvents(status, errNodes, res, hf);
+
+    ensureHostedFieldsSdk(hf.scriptUrl).then(function () {
+      if (self._cancelled || self.destroyed) return;
+      var sdk = typeof window !== 'undefined' ? window.HostedFields : null;
+      if (!sdk || typeof sdk.create !== 'function') {
+        throw ShipKitError('Secure card fields are unavailable.', 'payment', res);
+      }
+      // The SDK refuses a token whose `domain` claim is not byte-identical to
+      // this page's origin. Catching the mismatch here names the actual fault
+      // instead of the SDK's opaque "Invalid Access Token".
+      if (hf.domain && typeof window !== 'undefined' && hf.domain !== window.location.origin) {
+        throw ShipKitError(
+          'This page (' + window.location.origin + ') does not match the payment ' +
+          'token origin (' + hf.domain + ').', 'payment', res);
+      }
+      var fields = { submit: { target: '#' + HF_SUBMIT_ID } };
+      HF_FIELDS.forEach(function (f) { fields[f.name] = { target: '#' + f.id }; });
+
+      self._hf = sdk.create({
+        token: hf.token,
+        amount: hf.amount,
+        externalId: hf.externalId,
+        fields: fields,
+        shipping: hostedFieldsShipping(self.state.to) || undefined,
+        styles: hostedFieldsStyles()
+      });
+      // create() RETURNING is the proof the fields started — not what it returned.
+      // The SDK's return value is undocumented, and reading truthiness off it made
+      // every later error look like a start-up failure.
+      self._hfStarted = true;
+      setStatusText(status, 'Enter your card details to pay ' + money(hf.amount, hf.currency) + '.');
+    }).catch(function (err) {
+      self.hostedFieldsFallback(res, err);
+    });
+  };
+
+  /**
+   * Hosted Fields could not start (blocked by the host page's CSP, an SDK error,
+   * an origin mismatch). Recover onto the hosted form rather than dead-ending the
+   * buyer: use the session's own `form_url` when it carries one, otherwise open a
+   * fresh hosted-form session for the same rate.
+   *
+   * SAFE ONLY BEFORE A SUBMIT. Replacing the session is safe precisely because
+   * nothing was charged on the abandoned one; once the card has gone to the
+   * gateway that is no longer true, so a post-submit call refuses to re-mint and
+   * reports in place instead. Re-minting there would repoint the in-flight status
+   * poll at a new UNPAID session, orphan the real charge, and put a second payment
+   * form in front of a buyer who has already paid.
+   */
+  Widget.prototype.hostedFieldsFallback = function (res, err) {
+    var self = this;
+    if (this._cancelled || this.destroyed) return;
+    if (this._hfSubmitted) {
+      // Backstop, and deliberately SILENT to the buyer: the status poll is already
+      // running and it is the only thing entitled to decide this payment's outcome
+      // (it ends in a label, a decline, or its own timeout message). Re-framing
+      // here would tear down a poll that may be one tick from a bought label, over
+      // an error that is often just a teardown blip.
+      if (typeof window !== 'undefined' && window.console) {
+        console.warn('[ShipKit] Hosted Fields error after submit; leaving the ' +
+          'status poll to decide, not re-opening a session:', err && err.message);
+      }
+      return;
+    }
+    this.teardownHostedFields();
+    if (typeof window !== 'undefined' && window.console) {
+      console.warn('[ShipKit] Hosted Fields could not start:', err && err.message);
+    }
+    // Tell the integrator the opt-in rail stopped working. Silently degrading is
+    // how a forced-3-D-Secure merchant discovers a misconfiguration by watching
+    // sales stop: on those terminals the hosted form cannot complete at all.
+    this.emit('cardEntryFallback', err);
+    if (res && res.form_url && isFramableFormUrl(res.form_url)) {
+      return this.renderHostedForm(res);
+    }
+    var rate = this.state.selectedRate;
+    if (!rate || !this.state.shipmentId) {
+      this.showError('payment', err, 'We could not load the secure card fields.');
+      this.emit('error', err);
+      return;
+    }
+    return this.api.generatePaymentForm({
+      shipment_id: this.state.shipmentId,
+      rate_id: rate.id
+    }).then(function (form) {
+      if (self._cancelled || self.destroyed) return;
+      self.state.sessionId = form.session_id;
+      if (!self.state.sessionId) {
+        throw ShipKitError('Payment session was not created.', 'payment', form);
+      }
+      self.renderHostedForm(form);
+    }).catch(function () {
+      // Report the ORIGINAL Hosted Fields fault — the recovery attempt failing
+      // too is a symptom, and the first error is what an integrator must fix.
+      self.showError('payment', err, 'We could not load the secure card fields.');
+      self.emit('error', err);
+    });
+  };
+
+  /**
+   * Subscribe to the SDK's CustomEvents. They are attached to BOTH `document` and
+   * `window` because the SDK's dispatch target is not part of its contract, and a
+   * non-bubbling event on one is invisible to a listener on the other; the
+   * handlers are idempotent so a doubled delivery is harmless.
+   *
+   * The single load-bearing rule: `submit.result` starts the EXISTING server
+   * status poll. It never buys a label itself — a browser event is not proof of
+   * payment, and only `/api/payment/status` reporting approved + a liability
+   * shift may release the purchase.
+   */
+  Widget.prototype.bindHostedFieldsEvents = function (status, errNodes, res, hf) {
+    var self = this;
+    // One terminal outcome per session. Set before acting, so a doubled
+    // document+window delivery can neither double-poll nor re-render an error.
+    var settled = false;
+
+    // A terminal failure re-frames the widget, which orphans the field iframes.
+    // Unbind FIRST, or a later SDK event would drive a screen that no longer
+    // exists — including starting a status poll from behind an error message.
+    function fail(err, friendlyMsg) {
+      if (settled) return;
+      settled = true;
+      self.teardownHostedFields();
+      self.showError('payment', err, friendlyMsg);
+      self.emit('error', err);
+    }
+
+    function on(type, fn) {
+      var handler = function (ev) {
+        if (self._cancelled || self.destroyed) return;
+        fn((ev && ev.detail) || {});
+      };
+      [document, window].forEach(function (target) {
+        target.addEventListener(type, handler);
+        self._hfListeners.push({ target: target, type: type, fn: handler });
+      });
+    }
+
+    this._hfListeners = [];
+
+    // A CSP that allows the gateway as script-src but NOT frame-src loads the SDK
+    // fine and then blocks every field iframe, leaving four empty boxes and no
+    // error — the script 'error' event only ever catches a blocked script. The
+    // browser's own violation report is the reliable signal (a blocked iframe is
+    // still in the DOM, with a contentWindow and a size, so probing the elements
+    // proves nothing). Scoped tightly: frame-src only, the GATEWAY's host only, and
+    // never after a submit, so an unrelated blocked frame on the host page cannot
+    // tear down a working card form.
+    var gatewayHost = originHost(hf.scriptUrl);
+    var onCspViolation = function (ev) {
+      if (self._cancelled || self.destroyed || self._hfSubmitted) return;
+      var directive = String((ev && (ev.effectiveDirective || ev.violatedDirective)) || '');
+      if (directive.split(' ')[0] !== 'frame-src') return;
+      if (!gatewayHost || originHost(ev.blockedURI) !== gatewayHost) return;
+      self.hostedFieldsFallback(res, ShipKitError(
+        'This page\'s Content-Security-Policy blocks the card fields (frame-src ' +
+        gatewayHost + ').', 'payment', { blockedURI: ev.blockedURI }));
+    };
+    document.addEventListener('securitypolicyviolation', onCspViolation);
+    this._hfListeners.push({
+      target: document, type: 'securitypolicyviolation', fn: onCspViolation
+    });
+
+    on('hostedFields.ready', function () {
+      setStatusText(status, 'Enter your card details to pay ' + money(hf.amount, hf.currency) + '.');
+    });
+
+    on('hostedFields.validation', function (d) {
+      var node = errNodes[d.field];
+      if (node) node.textContent = d.valid === false ? (d.message || 'Check this field.') : '';
+    });
+
+    // Fires for AMEX under 3-D Secure: the issuer wants an address before it will
+    // authenticate. One is already sent when the buyer gave a complete one.
+    on('hostedFields.shippingRequired', function (d) {
+      if (d.shippingRequired && !hostedFieldsShipping(self.state.to)) {
+        setStatusText(status, 'Your bank needs a billing address — please go back and complete it.');
+      }
+    });
+
+    // BEFORE the fields come up this is a start-up failure and the hosted form is
+    // the right recovery. AFTER they are up, falling back would throw away a
+    // working card form over what may be a recoverable per-attempt error — so
+    // surface the message and leave the buyer where they are. The test is
+    // `_hfStarted`, an explicit flag: branching on whether the SDK returned an
+    // object inverted this whole decision on any SDK that returns undefined.
+    on('hostedFields.error', function (d) {
+      var message = d.message || 'The secure card fields reported an error.';
+      if (!self._hfStarted) {
+        return self.hostedFieldsFallback(res, ShipKitError(message, 'payment', d));
+      }
+      setStatusText(status, message);
+    });
+
+    // From here the card is with the gateway: a charge may exist, so the session
+    // is frozen (see hostedFieldsFallback).
+    on('submit.processing', function () {
+      self._hfSubmitted = true;
+      setStatusText(status, 'Contacting your bank…');
+    });
+
+    on('3ds.start', function () {
+      self._hfSubmitted = true;
+      setStatusText(status, 'Authenticating with your bank…');
+    });
+
+    on('3ds.additional-verification', function () {
+      setStatusText(status, 'Your bank asked for one more verification step…');
+    });
+
+    on('3ds.failure', function (d) {
+      fail(ShipKitError('3-D Secure authentication failed.', 'payment', d),
+        'Your bank did not authenticate this payment. Please try another card.');
+    });
+
+    on('submit.result', function (d) {
+      self._hfSubmitted = true;
+      if (d.result !== true) {
+        return fail(ShipKitError('Payment was declined.', 'payment', d),
+          'Your card was declined or authentication failed. Please try another card.');
+      }
+      if (settled) return;
+      settled = true;
+      setStatusText(status, 'Confirming your payment…');
+      // The SERVER decides. Same poll, same approved + liability_shift gate, same
+      // purchase-label call as the hosted-form rail.
+      self.pollPayment(status);
+    });
+  };
+
+  /** Drop the SDK instance and every listener it was bound with. Safe to repeat. */
+  Widget.prototype.teardownHostedFields = function () {
+    (this._hfListeners || []).forEach(function (l) {
+      l.target.removeEventListener(l.type, l.fn);
+    });
+    this._hfListeners = [];
+    if (this._hf && typeof this._hf.destroy === 'function') {
+      try { this._hf.destroy(); }
+      catch (e) { if (typeof window !== 'undefined' && window.console) console.warn('[ShipKit] Hosted Fields teardown threw:', e); }
+    }
+    this._hf = null;
+    // The fields are gone. `_hfSubmitted` is deliberately NOT cleared here: it
+    // records that a charge may exist, which a teardown does not undo. Only
+    // starting a brand-new payment (renderHostedFields) clears it.
+    this._hfStarted = false;
+  };
+
+  /**
+   * True unless the integrator explicitly asked for the old hosted-form iframe.
+   *
+   * In-page fields are the DEFAULT because they are the only card entry that
+   * completes on a 3-D Secure terminal — the gateway's own hosted form fails 3DS
+   * at submit — and because requiring an attribute to get a working checkout is
+   * a trap: the snippet stays one script tag and simply works. Defaulting costs
+   * nothing when the rail is unavailable: an older backend without the route, an
+   * unconfigured gateway or a refused mint all fall back to the hosted form
+   * automatically (see startPayment), so the worst case is exactly today's
+   * behaviour.
+   *
+   * `data-card-entry="hosted-form"` is the escape hatch back to the iframe.
+   */
+  function wantsHostedFields(config) {
+    var mode = String((config && config.cardEntry) || '').toLowerCase().replace(/[-_]/g, '');
+    return !(mode === 'hostedform' || mode === 'form' || mode === 'iframe' || mode === 'off');
+  }
 
   // Poll payment status until the issuer approves (or declines / times out),
   // then buy the label.
@@ -897,6 +1425,7 @@
 
   // Reset to a fresh flow, keeping ship-from + parcel defaults.
   Widget.prototype.reset = function () {
+    this.teardownHostedFields();
     this.state.to = null;
     this.state.shipmentId = null;
     this.state.rates = [];
@@ -938,6 +1467,20 @@
   // get an opaque origin (fully sandboxed); http(s) must be CROSS-origin so the
   // allow-scripts+allow-same-origin sandbox stays a real boundary; active schemes
   // (javascript:, etc.) and same-origin http(s) are refused. See finding #7.
+  /**
+   * The `host[:port]` of a URL, or null when it is not a parseable absolute-ish
+   * URL. Used to decide whether a CSP violation report names the payment gateway.
+   * A CSP `blockedURI` can arrive as a bare origin, a full URL, or a keyword like
+   * "inline" — all three go through the same parse, and the keywords fall out as
+   * null rather than matching anything.
+   */
+  function originHost(raw) {
+    if (!raw) return null;
+    try {
+      return new URL(raw, (typeof window !== 'undefined' ? window.location.href : undefined)).host || null;
+    } catch (e) { return null; }
+  }
+
   function isFramableFormUrl(raw) {
     var u;
     try { u = new URL(raw, (typeof window !== 'undefined' ? window.location.href : undefined)); }
@@ -997,6 +1540,12 @@
      * @param {Object} [config.from]            Optional pre-filled ship-from address.
      * @param {Object} [config.parcel]          Parcel dims/weight { length,width,height,weight } (weight in oz).
      * @param {'dark'|'light'} [config.theme]   Force a theme; omit to inherit the page.
+     * @param {'hosted-form'} [config.cardEntry] Card entry model. In-page Hosted
+     *   Fields (forced 3-D Secure, gateway-owned field iframes) is the DEFAULT and
+     *   needs no configuration; pass `'hosted-form'` to force the older hosted-form
+     *   iframe instead. The default falls back to the hosted form automatically when
+     *   the backend, the gateway or the host page's CSP will not support it, so
+     *   leaving this unset is always at least as good as setting it.
      * @param {Function} [config.onQuote]       ({ shipmentId, rates }) => void — first `quote` handler.
      * @param {Function} [config.onPurchase]    (label) => void — first `purchase` handler.
      * @param {Function} [config.onError]       (error) => void — first `error` handler.
@@ -1059,6 +1608,9 @@
       endpoint: tag.getAttribute('data-endpoint') || undefined,
       apiKey: tag.getAttribute('data-api-key') || undefined,
       theme: tag.getAttribute('data-theme') || undefined,
+      // In-page card fields are the default and need no attribute. The escape
+      // hatch back to the old iframe is data-card-entry="hosted-form".
+      cardEntry: tag.getAttribute('data-card-entry') || undefined,
       from: parseTagFrom(tag) || undefined
     };
   }

@@ -93,6 +93,35 @@ Everything else — configuration, callbacks, theming, framework snippets — is
 self-host. See the [integration guide](integration.md). The only difference is `managedKey`
 in place of `endpoint`.
 
+### Optional: in-page Hosted Fields card entry
+
+The card fields render **in your page** by default — nothing to add to the snippet — as
+gateway-owned cross-origin iframes, with the same forced 3-D Secure and the same
+server-verified purchase rule. It exists because the hosted-form rail's forced 3-D Secure
+fails platform-side at submit.
+
+```html
+<script src="https://shipkit.liftedholdings.com/js/shipkit.js"
+  data-managed-key="pk_live_your_publishable_key"
+  data-endpoint="https://shipkit.liftedholdings.com/api"
+  data-from='{"name":"Your Store","street1":"410 Terry Ave N","city":"Seattle","state":"WA","zip":"98109","country":"US"}'
+  data-mount="#shipkit" defer></script>
+```
+
+Your page must be served over **HTTPS** (the card token is bound to your exact origin), and
+your Content-Security-Policy must allow the gateway host as a `script-src` and `frame-src`.
+If either is missing the widget falls back to the hosted form on its own and fires a
+`cardEntryFallback` event — **watch for it**, because on a terminal that forces 3-D Secure the
+hosted form cannot complete, so the fallback is a recovery only on terminals where 3-D Secure
+is optional.
+
+**Tell Lifted which domains you will embed on.** Embedding origins are pinned **per
+deployment** (`SHIPKIT_CORS_ORIGINS`), not per key: the managed edge's allowlist is the union
+of every tenant's domains, and a key is not restricted to the subset you named. Any origin
+outside the deployment allowlist is refused with `403`. If you need a boundary that a key
+cannot cross, run your own deployment. Full details:
+[Card entry: Hosted Fields](integration.md#card-entry-hosted-fields-opt-in).
+
 ## How managed is priced — transparently
 
 Managed makes its margin on a **markup over the carrier's shipping rate** — **no per-label

@@ -9,6 +9,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **In-page card fields with forced 3-D Secure are now the DEFAULT** (2026-08-13) — the
+  managed snippet stays one script tag with no new attributes. The gateway's own
+  hosted form cannot complete a 3-D Secure payment (it rejects its own JWT at
+  submit), so the rail that works is the default rather than an opt-in. Any
+  deployment that cannot run it — an older backend without the route, an
+  unconfigured gateway, a page CSP that blocks the gateway frames — falls back to
+  the hosted form automatically and reports it through the new `cardEntryFallback`
+  event, so the worst case is exactly the previous behaviour. Force the old iframe
+  with `data-card-entry="hosted-form"`.
+- Minting is **not** gated on a registered origin. The token is bound to whichever
+  origin the browser presents, which is what the SDK requires; the hosted-form rail
+  has never gated on `Origin` either, so gating here would break every managed
+  merchant without closing anything. Abuse stays bounded by the server-computed
+  amount, the per-key+IP throttle, https-only origins, and forced 3-D Secure itself.
+  An operator wanting a tighter perimeter still pins `SHIPKIT_CORS_ORIGINS`.
+
+- **Hosted Fields card entry with forced 3-D Secure** (2026-08-12) — an
+  **opt-in, additive** payment rail: `POST /api/payment/hosted-fields/session`
+  mints a short-lived, origin-bound Hosted Fields access token and returns the
+  browser SDK's asset URL, so the card number, expiry, CVV and cardholder name
+  render **in the merchant's page** as gateway-owned cross-origin iframes and
+  3-D Secure runs in place. Enable it in the widget with
+  `data-card-entry="hosted-fields"` (or `cardEntry: 'hosted-fields'`).
+
+  **Why:** the hosted-form rail with forced 3-D Secure fails platform-side at
+  submit — the gateway rejects its own token (`could not validate jwt token`)
+  and never issues the 3-D Secure check — so a merchant on a forced-3DS terminal
+  could not complete a payment through it at all.
+
+  Nothing about the existing rail changes. `POST /api/payment/session`,
+  `/api/payment/status/{id}`, `/api/payment/return/{id}` and
+  `/api/payment/purchase-label/{id}` are byte-identical, and the new endpoint
+  writes the **same** session shape and `externalId` scheme, so status
+  verification and label purchase work against it unchanged. The amount stays
+  server-authoritative (rate + markup + surcharge, BigDecimal HALF_UP 2dp) and a
+  client-sent amount is still ignored; a label is still bought **only** when the
+  server reports `approved` **and** a 3-D Secure liability shift — a browser
+  `submit.result` event buys nothing.
+
+  The token's `domain` claim is taken from the request's `Origin` header (the
+  SDK refuses a token whose claim is not byte-identical to
+  `window.location.origin`), never from the body and never hardcoded. A missing
+  or malformed `Origin` is a `400`; an origin outside `SHIPKIT_CORS_ORIGINS` is
+  a `403`, so a lifted publishable key cannot mint tokens against the merchant's
+  terminal from an attacker's site.
+
+  **`SHIPKIT_CORS_ORIGINS` must be pinned to use this rail, and its default `*`
+  fails CLOSED here** — an unpinned deployment mints only for its own
+  `SHIPKIT_BASE_URL` origin. The mint binds no amount (Hosted Fields takes it in
+  the browser), so the origin allowlist is the only server-side gate on a
+  credential that authorizes a card charge, and a publishable key is public by
+  design. `*` remains "any origin" for ordinary CORS, which only exposes JSON.
+  The route is publishable-key safe and rate-limited alongside the other paid
+  paths.
+
+  A session opened on this rail is stamped `shipkit-hf-…` in its `externalId`
+  (still `shipkit-`-prefixed, still inside the 64-character cap, no schema
+  change). `/api/payment/purchase-label/{id}` reads that marker and makes
+  gateway-amount reconciliation **mandatory** for those sessions: a transaction
+  record whose amount this server cannot read refuses the buy with `402` instead
+  of falling through. On this rail that comparison is the only thing binding the
+  charge to the server-computed quote, so it may not fail open.
+
+  Every failure mode degrades to the hosted form: an older backend with no such
+  route, an unconfigured gateway, a refused origin, a CSP-blocked SDK script, or
+  a CSP-blocked field iframe (caught from the browser's own violation report —
+  a blocked frame is still in the DOM, so probing the elements proves nothing).
+  Each one now fires a **`cardEntryFallback`** widget event carrying the
+  underlying error. **Subscribe to it:** on a terminal that *forces* 3-D Secure
+  the hosted form cannot complete, so for those merchants the fallback is an
+  outage, not a graceful degrade.
+
 - **`data-from` on the managed script tag** (2026-07-28) — the copy-paste
   snippet can now carry the address you ship **from**, as JSON
   (`data-from='{"street1":…,"city":…,"state":…,"zip":…,"country":"US"}'`) or as
@@ -32,6 +104,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admin-gated `/api/keys` routes.
 
 ### Fixed
+
+- **A Hosted Fields error after the card was charged could charge the buyer
+  twice** (2026-08-12) — the widget decided "did the card fields start?" from
+  the value `HostedFields.create()` happened to return, which is not part of the
+  gateway SDK's documented contract. Against an SDK that returns nothing, every
+  later `hostedFields.error` looked like a start-up failure: the widget opened a
+  **second, unpaid** payment session and overwrote `state.sessionId` underneath
+  the in-flight status poll, so the real approved charge was never polled, never
+  spent on a label and never refunded, while a fresh payment form went in front
+  of an already-charged buyer. Initialization and submit are now tracked as
+  explicit lifecycle state; nothing may re-mint a session once a submit has been
+  observed.
+
+- **A payment that was approved just after the charge window closed took the
+  money and refused the label** (2026-08-12) — `purchase-label` enforced the
+  30-minute window *before* verifying the payment, so a card submitted at 29:40
+  whose issuer challenge completed at 30:20 got `410 expired` with no refund
+  path and a "Start over" button that charged again. The window now gates stale
+  **unpaid** sessions only: a session whose charge a fresh server-side
+  verification proves is approved with a liability shift is bought regardless of
+  the window. The repricing guard and the atomic idempotency claim are unchanged.
+
+- **`SHIPKIT_CORS_ORIGINS=*` authorized Hosted Fields token minting for any
+  origin** (2026-08-12) — see the rail's entry above. It now fails closed.
+
+- **Hosted Fields token minting parsed the wrong response key** (2026-08-12) —
+  `LiftedPaymentsClient.hostedFieldsToken` read `accessToken`/`token`, but the
+  gateway returns the JWT as snake_case `access_token`. Every real mint would
+  have failed with "Lifted Payments did not return a Hosted Fields token" while
+  the camelCase test mock stayed green. `access_token` is now read first, the
+  aliases are still tolerated, and `expires_at` is surfaced. A loopback http
+  origin (`http://127.0.0.1:<port>` / `http://localhost:<port>`) is now accepted
+  so local development can exercise the real flow; every other origin is still
+  https-only.
 
 - **Every 3-D Secure card payment ended on a raw `401`** (2026-07-28) — the
   gateway returns the cardholder to `GET /api/payment/return/{sessionId}` as a
@@ -112,6 +218,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   duplicate-suspected reason) instead of the bare status code.
 
 ### Changed
+
+- **`docs/managed.md` no longer claims per-key origin pinning** (2026-08-12) —
+  embedding origins are pinned **per deployment** (`SHIPKIT_CORS_ORIGINS`); no
+  per-key origin mechanism exists. On a shared managed edge the allowlist is the
+  union of every tenant's domains, and the docs now say so.
 
 - **Hosted-form path verified** — `/api/gateway/hosted-form` is now the
   verified default creation path per the gateway contract; the `UNVERIFIED`

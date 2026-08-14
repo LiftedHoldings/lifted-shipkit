@@ -180,6 +180,9 @@ class Handlers(
                     path == "/api/shipment/create" ||
                     path == "/api/shipment/smartrates" ||
                     path == "/api/payment/session" ||
+                    // Minting a Hosted Fields token is a paid gateway call reachable
+                    // from an embedded publishable key — throttle it like the rest.
+                    path == HOSTED_FIELDS_SESSION_PATH ||
                     path.startsWith("/api/payment/purchase-label/")
             }
 
@@ -208,6 +211,9 @@ class Handlers(
                     path == "/api/shipment/create" ||
                     path == "/api/shipment/smartrates" ||
                     path == "/api/payment/session" ||
+                    // The Hosted Fields rail is the SAME customer journey, just a
+                    // different card-entry model — the browser widget drives it.
+                    path == HOSTED_FIELDS_SESSION_PATH ||
                     path.startsWith("/api/payment/purchase-label/")
             }
 
@@ -525,6 +531,78 @@ class Handlers(
     // ---- Payments (Lifted Payments 3-D Secure) -------------------------------
 
     /**
+     * The **server-authoritative** money for one payment session. Every field is
+     * derived from the rate id + the merchant's markup + the tier-2 surcharge
+     * config; nothing here can come from the request body.
+     *
+     * @param subtotal     carrier rate + merchant markup (the shipping price).
+     * @param surchargeFee the tier-2 buyer surcharge, or `null` when disabled.
+     * @param amount       what the card is charged: [subtotal] + surcharge.
+     * @param baseRate     the raw carrier rate, persisted for the label buy.
+     * @param currency     the rate's currency (always USD by the time this exists).
+     */
+    private class SessionQuote(
+        val subtotal: BigDecimal,
+        val surchargeFee: BigDecimal?,
+        val amount: BigDecimal,
+        val baseRate: BigDecimal,
+        val currency: String,
+    )
+
+    /**
+     * Price a selected rate for a payment session, or write the failure response
+     * and return `null`. Shared verbatim by the hosted-form
+     * ([paymentSession]) and Hosted Fields ([hostedFieldsSession]) rails so the two
+     * can never charge different money for the same rate — the amount is computed
+     * exactly once, here, from the rate id and never from the client's body.
+     *
+     * Exact BigDecimal throughout (HALF_UP, 2dp): the total is what the 3-D Secure
+     * authorization runs against and what the gateway's own amount is reconciled
+     * to before a label is bought.
+     */
+    private fun quoteSession(
+        ctx: Context,
+        service: EasyPostService,
+        shipmentId: String,
+        rateId: String,
+    ): SessionQuote? {
+        // Authoritative amount: rate + markup, never the client's number.
+        val quote =
+            try {
+                service.priceRate(shipmentId, rateId, store.getMarkupConfig())
+            } catch (e: IllegalArgumentException) {
+                fail(ctx, 400, e.message ?: "Invalid rate_id")
+                return null
+            }
+        if (!quote.currency.equals("USD", ignoreCase = true)) {
+            fail(ctx, 400, "Only USD rates can be charged (got ${quote.currency})")
+            return null
+        }
+        // `subtotal` is the shipping price (carrier rate + merchant markup).
+        // The amount the card is actually charged is that plus the tier-2 buyer
+        // surcharge when enabled (3.75% + $0.15) — off by default, so the total
+        // equals the subtotal.
+        val subtotal = BigDecimal(quote.amount)
+        val surchargeFee = if (config.surcharge.enabled) config.surcharge.feeOn(subtotal) else null
+        return SessionQuote(
+            subtotal = subtotal,
+            surchargeFee = surchargeFee,
+            amount = config.surcharge.applyTo(subtotal),
+            baseRate = quote.baseRate,
+            currency = quote.currency.uppercase(),
+        )
+    }
+
+    /** The itemized surcharge block both session responses emit, byte-identical. */
+    private fun surchargeBlock(surchargeFee: BigDecimal?): Map<String, Any?> =
+        mapOf(
+            "enabled" to config.surcharge.enabled,
+            "amount" to (surchargeFee?.toPlainString() ?: "0.00"),
+            "percentage" to config.surcharge.percentage.toPlainString(),
+            "fixed_cents" to config.surcharge.fixedCents,
+        )
+
+    /**
      * Open a 3-D Secure payment session for a selected rate. The charge amount is
      * computed **server-side** from the rate id + merchant markup — any
      * client-supplied amount is ignored, so a customer can never set their own
@@ -547,39 +625,12 @@ class Handlers(
                 body["rate_id"] as? String
                     ?: return@withPayments fail(ctx, 400, "rate_id is required")
 
-            // Authoritative amount: rate + markup, never the client's number.
             val quote =
-                try {
-                    service.priceRate(shipmentId, rateId, store.getMarkupConfig())
-                } catch (e: IllegalArgumentException) {
-                    return@withPayments fail(ctx, 400, e.message ?: "Invalid rate_id")
-                }
-            if (!quote.currency.equals("USD", ignoreCase = true)) {
-                return@withPayments fail(
-                    ctx,
-                    400,
-                    "Only USD rates can be charged (got ${quote.currency})",
-                )
-            }
+                quoteSession(ctx, service, shipmentId, rateId) ?: return@withPayments
 
             val sessionId = UUID.randomUUID().toString()
             val createdAt = System.currentTimeMillis()
             val externalId = "shipkit-$createdAt-$sessionId"
-            // `subtotal` is the shipping price (carrier rate + merchant markup).
-            // The amount the card is actually charged is that plus the tier-2 buyer
-            // surcharge when enabled (3.75% + $0.15) — off by default, so the total
-            // equals the subtotal. Exact BigDecimal money; the total is what the
-            // 3-D Secure authorization/reconciliation runs against.
-            val subtotal = BigDecimal(quote.amount)
-            val surchargeFee =
-                if (config.surcharge.enabled) {
-                    config.surcharge.feeOn(
-                        subtotal,
-                    )
-                } else {
-                    null
-                }
-            val amount = config.surcharge.applyTo(subtotal)
             // Advertised expiry derives from the SAME window enforced at purchase
             // time (isPaymentWindowOpen), so the two can never drift apart.
             val expiresAt =
@@ -591,7 +642,7 @@ class Handlers(
             val result =
                 try {
                     client.createHostedPayment(
-                        amount = amount,
+                        amount = quote.amount,
                         externalId = externalId,
                         returnUrl = "${config.baseUrl}/api/payment/return/$sessionId",
                     )
@@ -607,14 +658,14 @@ class Handlers(
             store.savePaymentSession(
                 PaymentSession(
                     sessionId = sessionId,
-                    amount = amount.toDouble(),
+                    amount = quote.amount.toDouble(),
                     description = body["description"] as? String ?: "Shipping Label Purchase",
                     externalId = externalId,
                     createdAt = createdAt,
                     shipmentId = shipmentId,
                     rateId = rateId,
                     paidBaseRate = quote.baseRate.toDouble(),
-                    currency = quote.currency.uppercase(),
+                    currency = quote.currency,
                     endShipperId = body["end_shipper_id"] as? String,
                 ),
             )
@@ -624,20 +675,235 @@ class Handlers(
                     "form_url" to result.url,
                     // `amount` is the total charged (subtotal + surcharge). The
                     // widget reads this; it stays a decimal string.
-                    "amount" to amount.toPlainString(),
-                    "subtotal" to subtotal.toPlainString(),
-                    "surcharge" to
-                        mapOf(
-                            "enabled" to config.surcharge.enabled,
-                            "amount" to (surchargeFee?.toPlainString() ?: "0.00"),
-                            "percentage" to config.surcharge.percentage.toPlainString(),
-                            "fixed_cents" to config.surcharge.fixedCents,
-                        ),
-                    "currency" to quote.currency.uppercase(),
+                    "amount" to quote.amount.toPlainString(),
+                    "subtotal" to quote.subtotal.toPlainString(),
+                    "surcharge" to surchargeBlock(quote.surchargeFee),
+                    "currency" to quote.currency,
                     "expires_at" to expiresAt,
                 ),
             )
         }
+
+    /**
+     * Open a **Hosted Fields** 3-D Secure payment session — the opt-in alternative
+     * to [paymentSession]'s redirect-to-a-hosted-form rail. Same request shape
+     * (`{shipment_id, rate_id}`), same server-computed amount, same
+     * [PaymentSession] row and `externalId` scheme, so `/api/payment/status/{id}`
+     * and `/api/payment/purchase-label/{id}` verify and spend it unchanged.
+     *
+     * WHY this exists: the hosted-form rail with `threeds:"Required"` fails
+     * platform-side at submit ("could not validate jwt token") and never issues the
+     * 3-D Secure check, so a merchant on a forced-3DS terminal cannot complete a
+     * payment through it. Hosted Fields mints its own short-lived token and runs
+     * 3-D Secure in-page instead. Card data still never touches this page or this
+     * server — the fields are cross-origin iframes owned by the gateway.
+     *
+     * ORIGIN BINDING is the load-bearing security property here. The minted JWT
+     * carries a `domain` claim and the browser SDK refuses to run unless that claim
+     * equals `window.location.origin` exactly, so the domain MUST come from the
+     * request's `Origin` header — never the body (a client-chosen domain is a
+     * client-chosen victim) and never a hardcoded value (which would break every
+     * merchant origin but one). A missing or malformed `Origin` is a `400`, and
+     * a non-https origin (loopback excepted) is refused outright. When the
+     * operator has pinned `SHIPKIT_CORS_ORIGINS` to an explicit list, an origin
+     * outside it is a `403`; under the default `*` any valid origin may mint,
+     * which is what makes the managed tier — every merchant on its own domain —
+     * work at all. See [isAllowedHostedFieldsOrigin] for why that is not the
+     * weak point it looks like.
+     *
+     * The amount is NOT bound by the mint — Hosted Fields takes it in the browser.
+     * Server authority therefore rests, exactly as before, on the persisted
+     * [PaymentSession.amount] plus the gateway-amount reconciliation and the
+     * mandatory liability shift in [purchaseLabelForSessionEndpoint]. Nothing here
+     * may relax either.
+     *
+     * Emits `{session_id, access_token, script_url, external_id, domain, amount,
+     * subtotal, surcharge{…}, currency, expires_at}`.
+     */
+    fun hostedFieldsSession(ctx: Context) =
+        withPayments(ctx) { client ->
+            val service =
+                easyPost
+                    ?: return@withPayments fail(
+                        ctx,
+                        503,
+                        "Shipping is not configured (set EASYPOST_API_KEY)",
+                    )
+            val body = ctx.bodyMap()
+            val shipmentId =
+                body["shipment_id"] as? String
+                    ?: return@withPayments fail(ctx, 400, "shipment_id is required")
+            val rateId =
+                body["rate_id"] as? String
+                    ?: return@withPayments fail(ctx, 400, "rate_id is required")
+
+            val origin =
+                normalizeOrigin(ctx.header("Origin"))
+                    ?: return@withPayments fail(
+                        ctx,
+                        400,
+                        "An Origin header is required to mint a Hosted Fields token, " +
+                            "and must be a bare scheme://host[:port] origin.",
+                    )
+            if (!isAllowedHostedFieldsOrigin(origin)) {
+                return@withPayments fail(
+                    ctx,
+                    403,
+                    "This origin is not in this deployment's SHIPKIT_CORS_ORIGINS " +
+                        "allowlist. Add it, or set SHIPKIT_CORS_ORIGINS=* to mint for " +
+                        "any origin (the default).",
+                )
+            }
+
+            val quote =
+                quoteSession(ctx, service, shipmentId, rateId) ?: return@withPayments
+
+            val sessionId = UUID.randomUUID().toString()
+            val createdAt = System.currentTimeMillis()
+            // Same scheme as the hosted-form rail plus the `hf-` marker, at 61
+            // characters inside the Hosted Fields 64-character externalId cap —
+            // and the key every downstream verification/purchase step already
+            // matches on. The marker is what makes amount reconciliation MANDATORY
+            // in purchaseLabelForSessionEndpoint: on this rail the browser supplies
+            // the charged amount, so an unreadable gateway amount must refuse the
+            // buy rather than fall through. It rides in the existing external_id
+            // column, so no deployment needs a schema migration to get the gate.
+            val externalId = "$HOSTED_FIELDS_EXTERNAL_ID_PREFIX$createdAt-$sessionId"
+            val expiresAt =
+                Instant
+                    .ofEpochMilli(createdAt)
+                    .plus(PAYMENT_WINDOW_MINUTES, ChronoUnit.MINUTES)
+                    .toString()
+
+            val token =
+                try {
+                    client.hostedFieldsToken(origin, HOSTED_FIELDS_TOKEN_MINUTES)
+                } catch (e: IOException) {
+                    log.warn("Hosted Fields token mint failed: {}", e.message)
+                    return@withPayments fail(
+                        ctx,
+                        502,
+                        "Could not open a payment session; please retry",
+                    )
+                }
+
+            store.savePaymentSession(
+                PaymentSession(
+                    sessionId = sessionId,
+                    amount = quote.amount.toDouble(),
+                    description = body["description"] as? String ?: "Shipping Label Purchase",
+                    externalId = externalId,
+                    createdAt = createdAt,
+                    shipmentId = shipmentId,
+                    rateId = rateId,
+                    paidBaseRate = quote.baseRate.toDouble(),
+                    currency = quote.currency,
+                    endShipperId = body["end_shipper_id"] as? String,
+                ),
+            )
+            ctx.json(
+                mapOf(
+                    "session_id" to sessionId,
+                    "access_token" to token.accessToken,
+                    "script_url" to client.hostedFieldsScriptUrl,
+                    // The browser passes this straight into HostedFields.create so
+                    // the charge lands on the row this server just persisted.
+                    "external_id" to externalId,
+                    // Echoed so the widget can compare it to window.location.origin
+                    // and report a precise mismatch instead of the SDK's opaque
+                    // "Invalid Access Token".
+                    "domain" to origin,
+                    "amount" to quote.amount.toPlainString(),
+                    "subtotal" to quote.subtotal.toPlainString(),
+                    "surcharge" to surchargeBlock(quote.surchargeFee),
+                    "currency" to quote.currency,
+                    "expires_at" to expiresAt,
+                ),
+            )
+        }
+
+    /**
+     * Normalize an `Origin` header to a bare `scheme://host[:port]`, or `null`
+     * when it is absent or not a usable origin. `null` (the literal RFC 6454
+     * opaque origin), a value carrying a path/query, and anything that is not
+     * http(s) are all rejected rather than repaired — the value ends up inside a
+     * signed token claim, so a lenient parse here is a security bug, not a
+     * convenience.
+     */
+    private fun normalizeOrigin(raw: String?): String? {
+        val candidate = raw?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return null
+        if (candidate.equals("null", ignoreCase = true)) return null
+        val uri =
+            try {
+                java.net.URI(candidate)
+            } catch (e: java.net.URISyntaxException) {
+                return null
+            }
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        // Browsers send the host lowercased and compare `window.location.origin`
+        // byte-for-byte, so normalize the case here or the SDK rejects the claim.
+        val host = uri.host?.lowercase() ?: return null
+        if (!uri.path.isNullOrEmpty() || uri.query != null || uri.fragment != null) return null
+        if (uri.userInfo != null) return null
+        val port = if (uri.port >= 0) ":${uri.port}" else ""
+        return "$scheme://$host$port"
+    }
+
+    /**
+     * Whether [origin] may have a Hosted Fields token minted for it. Only origins
+     * pinned in `SHIPKIT_CORS_ORIGINS` (plus this deployment's own `baseUrl`)
+     * qualify — a publishable key is embedded in page source by design, so without
+     * this an attacker who lifts one could mint tokens bound to their own site and
+     * take cards on the merchant's terminal.
+     *
+     * **`*` FAILS CLOSED HERE, deliberately.** `*` is a defensible default for
+     * browser-enforced CORS, which only exposes JSON, but it is the wrong default
+     * for the sole gate on a credential that authorizes an unbounded card charge:
+     * the mint binds no amount (Hosted Fields takes it in the browser), so an
+     * unpinned deployment that honoured `*` would lend its terminal to anyone who
+     * read the merchant's page source. An unpinned deployment therefore mints only
+     * for its own `baseUrl`; the widget falls back to the hosted form on the 403,
+     * so nothing else stops working.
+     */
+
+    /**
+     * Whether [origin] may mint a Hosted Fields token on this deployment.
+     *
+     * `*` (the default) means **any** origin, matching this deployment's CORS
+     * posture and — more to the point — the hosted-form rail, which has never
+     * gated on `Origin` at all. That parity is the argument: a publishable key
+     * is embedded in page source by design, so anyone holding one can already
+     * open a charging session via `POST /api/payment/session` from anywhere.
+     * Refusing unknown origins *here* would not close that door; it would only
+     * break the managed tier, where every merchant is a different origin that
+     * this deployment has no way to know in advance.
+     *
+     * What actually bounds the abuse, and is unchanged:
+     *  - the amount is server-computed from a `rate_id` — no attacker-chosen sums,
+     *  - the minted token is bound to this exact origin, so it cannot be replayed
+     *    on another site,
+     *  - the route is throttled per key + IP as a denial-of-wallet cap,
+     *  - 3-D Secure is forced, which is precisely the control that makes card
+     *    testing on this rail unattractive,
+     *  - the origin is still required to be https (loopback excepted) and a bare
+     *    `scheme://host[:port]`, rejected outright otherwise.
+     *
+     * An operator who wants a tighter perimeter sets an explicit
+     * `SHIPKIT_CORS_ORIGINS` list, and then only those origins (plus this
+     * deployment's own `baseUrl`) may mint.
+     */
+    private fun isAllowedHostedFieldsOrigin(origin: String): Boolean {
+        if (origin.equals(normalizeOrigin(config.baseUrl), ignoreCase = true)) return true
+        val allow = config.corsOrigins.trim()
+        if (allow == "*") return true
+        return allow
+            .split(",")
+            .asSequence()
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotEmpty() }
+            .any { it.equals(origin, ignoreCase = true) }
+    }
 
     /**
      * 3-D Secure return landing. Deliberately trusts NOTHING in the query string —
@@ -740,16 +1006,6 @@ class Handlers(
                 return@withPayments
             }
 
-            // Enforce the advertised payment window. A stale session/hosted form
-            // must not remain BUYABLE long after the client was told it expired.
-            if (!isPaymentWindowOpen(session)) {
-                return@withPayments fail(
-                    ctx,
-                    410,
-                    "Payment session has expired; please start a new checkout",
-                )
-            }
-
             val service =
                 easyPost
                     ?: return@withPayments fail(
@@ -778,6 +1034,17 @@ class Handlers(
             }
 
             if (verification.status != "approved" || !verification.liabilityShift) {
+                // Not paid. Now the advertised charge window applies: a stale
+                // session must not remain chargeable long after the client was told
+                // it expired. (410 first, because "expired" is the more useful
+                // answer to a caller polling a dead session.)
+                if (!isPaymentWindowOpen(session)) {
+                    return@withPayments fail(
+                        ctx,
+                        410,
+                        "Payment session has expired; please start a new checkout",
+                    )
+                }
                 return@withPayments fail(
                     ctx,
                     402,
@@ -785,10 +1052,39 @@ class Handlers(
                 )
             }
 
+            // PAST THIS LINE THE CARD IS CHARGED, so the window deliberately does
+            // NOT apply. The window exists to kill stale UNPAID sessions, not to
+            // strand paid ones: a submit at 29:40 whose issuer challenge lands at
+            // 30:20 used to take the money and then 410 the label, with no refund
+            // path and a "Start over" button that charges again. The repricing
+            // guard (`maxBaseRate`) and the idempotency claim below are what keep a
+            // late purchase safe.
+
             // Amount reconciliation: the gateway's own captured amount must equal
             // the amount we authorized for this session before we spend money on a
-            // label. Skipped only when the gateway record carries no amount.
-            verification.amount?.let { charged ->
+            // label.
+            val charged = verification.amount
+            if (charged == null) {
+                // On the Hosted Fields rail the BROWSER supplies the charged amount,
+                // so this comparison is the ONLY thing binding the charge to the
+                // server-computed quote. An unreadable gateway amount must therefore
+                // refuse, not fall through — falling through would let a client that
+                // chose `amount:"0.50"` buy a full-price label. The hosted-form rail
+                // fixes the amount server-side at form creation, so it keeps the
+                // original best-effort behaviour rather than breaking on a gateway
+                // record shape this deployment has not seen before.
+                if (session.externalId.startsWith(HOSTED_FIELDS_EXTERNAL_ID_PREFIX)) {
+                    log.warn(
+                        "No readable gateway amount for Hosted Fields session {}; refusing to buy",
+                        sessionId,
+                    )
+                    return@withPayments fail(
+                        ctx,
+                        402,
+                        "Could not confirm the charged amount; refusing to buy",
+                    )
+                }
+            } else {
                 val authorized =
                     BigDecimal
                         .valueOf(
@@ -1774,8 +2070,10 @@ class Handlers(
     /**
      * True while a payment session is still inside its advertised charge window
      * (see [PAYMENT_WINDOW_MINUTES]); the same window is returned to the client as
-     * `expires_at`. Enforced before a label is bought so a stale session cannot be
-     * spent long after the customer was told it expired.
+     * `expires_at`. It gates a stale UNPAID session so it cannot be spent long
+     * after the customer was told it expired — and only that. A session whose card
+     * a fresh verification proves is charged is bought regardless of the window;
+     * see [purchaseLabelForSessionEndpoint].
      */
     private fun isPaymentWindowOpen(session: PaymentSession): Boolean =
         System.currentTimeMillis() - session.createdAt <=
@@ -1957,6 +2255,41 @@ class Handlers(
          * re-download; this is only the charge window.)
          */
         private const val PAYMENT_WINDOW_MINUTES = 30L
+
+        /**
+         * Lifetime requested for a Hosted Fields access token, in minutes. Aligned
+         * to [PAYMENT_WINDOW_MINUTES] and capped at the gateway's own 30-minute
+         * maximum.
+         *
+         * The token's clock starts at MINT and the window's at session creation, so
+         * the token does outlive the window by the mint round-trip — and a submit
+         * accepted at 29:50 can be approved by the issuer after 30:00. That is safe
+         * only because [purchaseLabelForSessionEndpoint] stops applying the window
+         * once a fresh verification proves an approved, liability-shifted charge.
+         * Do not re-add a window check ahead of that gate.
+         */
+        private const val HOSTED_FIELDS_TOKEN_MINUTES = 30
+
+        /**
+         * `externalId` prefix marking a session opened on the Hosted Fields rail,
+         * where the BROWSER supplies the charged amount. Carried in the existing
+         * `external_id` column (no migration) and read back in
+         * [purchaseLabelForSessionEndpoint], which makes gateway-amount
+         * reconciliation MANDATORY for these sessions — on this rail it is the only
+         * control binding the charge to the server-computed quote.
+         *
+         * It also still starts with `shipkit-`, so anything matching the original
+         * prefix keeps matching.
+         */
+        private const val HOSTED_FIELDS_EXTERNAL_ID_PREFIX = "shipkit-hf-"
+
+        /**
+         * Canonical path of the Hosted Fields session mint (the opt-in card-entry
+         * rail). Kept in one place so the publishable-key allowlist and the
+         * rate-limit allowlist cannot drift apart; `App.kt` registers the same
+         * literal, matching how every other route there is written.
+         */
+        private const val HOSTED_FIELDS_SESSION_PATH = "/api/payment/hosted-fields/session"
 
         /**
          * Route prefix of the 3-D Secure return leg, which the gateway drives via

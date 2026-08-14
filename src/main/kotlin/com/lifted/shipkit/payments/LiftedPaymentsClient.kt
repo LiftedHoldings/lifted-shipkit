@@ -170,10 +170,14 @@ data class HostedPaymentResult(
  *
  * @param accessToken the token the browser passes to the Hosted Fields SDK.
  * @param expiration  minutes the token is valid (echoed from the request).
+ * @param expiresAt   the gateway's own UTC expiry stamp, when it returned one.
+ *                    Advisory only — the server-side payment window
+ *                    (`isPaymentWindowOpen`) is what actually gates a purchase.
  */
 data class HostedFieldsToken(
     val accessToken: String,
     val expiration: Int,
+    val expiresAt: String? = null,
 )
 
 /**
@@ -295,9 +299,22 @@ class LiftedPaymentsClient(
      * step. The returned [HostedFieldsToken.accessToken] is handed to the Hosted
      * Fields SDK; the resulting card token is charged server-side by [sale].
      *
-     * @param domain      the https origin the fields are embedded on (required by
-     *                    Maverick; must be https).
-     * @param expirationMinutes token lifetime, clamped to 1..30 minutes.
+     * The `domain` claim baked into the returned JWT is enforced **by the SDK in
+     * the browser**: `HostedFields.js` refuses the token unless the claim equals
+     * `window.location.origin` byte-for-byte. So [domain] must be the FULL origin
+     * of the embedding page (scheme + host + explicit port), taken from the
+     * request that is about to render the fields — never a hardcoded value, or
+     * every merchant site but one fails with `Invalid Access Token`.
+     *
+     * One token authorizes ONE payment; mint a fresh token per payment.
+     *
+     * @param domain      the origin the fields are embedded on. https is required
+     *                    in production; loopback (`http://127.0.0.1:<port>` /
+     *                    `http://localhost:<port>`) is accepted so a local
+     *                    development server can run the real flow — the gateway
+     *                    itself accepts a loopback origin.
+     * @param expirationMinutes token lifetime, clamped to 1..30 minutes (30 is the
+     *                    gateway's own maximum; a larger request is rejected).
      */
     @Throws(IOException::class)
     fun hostedFieldsToken(
@@ -305,8 +322,8 @@ class LiftedPaymentsClient(
         expirationMinutes: Int = 15,
     ): HostedFieldsToken {
         val cleanDomain = domain.trim().trimEnd('/')
-        if (!cleanDomain.startsWith("https://")) {
-            throw IOException("Hosted Fields domain must be https")
+        if (!isAcceptableHostedFieldsOrigin(cleanDomain)) {
+            throw IOException("Hosted Fields domain must be https (or a loopback http origin)")
         }
         val expiration = expirationMinutes.coerceIn(1, 30)
         val payload =
@@ -320,11 +337,53 @@ class LiftedPaymentsClient(
             )
         // Hosted Fields token minting is a DASHBOARD-host endpoint.
         val json = postJson("${config.dashboardBaseUrl}/api/hosted-fields/token", payload)
+        // The verified live reply keys the JWT as `access_token`; read that FIRST.
+        // `accessToken`/`token` stay accepted as tolerated aliases so a differently
+        // provisioned account still works — but reading only those (as this once
+        // did) throws "did not return a Hosted Fields token" against the real
+        // dashboard while a camelCase mock keeps the test suite green.
         val token =
-            (json["accessToken"] as? String)
+            (json["access_token"] as? String)
+                ?: (json["accessToken"] as? String)
                 ?: (json["token"] as? String)
                 ?: throw IOException("Lifted Payments did not return a Hosted Fields token")
-        return HostedFieldsToken(accessToken = token, expiration = expiration)
+        return HostedFieldsToken(
+            accessToken = token,
+            expiration = expiration,
+            expiresAt = (json["expires_at"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /**
+     * The absolute URL of the Hosted Fields browser SDK on this deployment's
+     * dashboard host. Handed to the browser by the session endpoint so the widget
+     * never hardcodes a Maverick hostname and a sandbox deployment loads the
+     * sandbox SDK.
+     */
+    val hostedFieldsScriptUrl: String
+        get() = "${config.dashboardBaseUrl}/js/HostedFields.js"
+
+    /**
+     * Whether [origin] may be used as the Hosted Fields `domain` claim. Production
+     * origins must be https — a token bound to a plaintext origin would let a
+     * network attacker serve a card form under the merchant's terminal. Loopback
+     * is the single exception, because a developer running the real gateway flow
+     * locally has no https origin and the gateway accepts `http://127.0.0.1:<port>`.
+     */
+    private fun isAcceptableHostedFieldsOrigin(origin: String): Boolean {
+        val uri =
+            try {
+                java.net.URI(origin)
+            } catch (e: java.net.URISyntaxException) {
+                return false
+            }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme == "https") return true
+        if (scheme != "http") return false
+        // URI.getHost() strips the brackets from an IPv6 literal, so `[::1]`
+        // arrives here as `::1` — string-slicing the origin would not.
+        val host = uri.host?.lowercase() ?: return false
+        return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
     }
 
     // ---- Money calls: sale / capture / refund / get --------------------------
@@ -1059,11 +1118,24 @@ class LiftedPaymentsClient(
      */
     private fun parseTxnAmount(txn: Map<*, *>): BigDecimal? {
         val raw = txn["amount"] ?: txn["capturedAmount"] ?: txn["authorizedAmount"]
-        return when (raw) {
-            is Number -> runCatching { BigDecimal(raw.toString()) }.getOrNull()
-            is String -> raw.trim().takeIf { it.isNotEmpty() }?.let { it.toBigDecimalOrNull() }
-            else -> null
+        val parsed =
+            when (raw) {
+                is Number -> runCatching { BigDecimal(raw.toString()) }.getOrNull()
+                is String -> raw.trim().takeIf { it.isNotEmpty() }?.let { it.toBigDecimalOrNull() }
+                else -> null
+            }
+        if (parsed == null) {
+            // A record we cannot price is the one case where amount reconciliation
+            // silently does not happen, so make it OBSERVABLE rather than invisible:
+            // the caller refuses the buy on the Hosted Fields rail, and this line is
+            // what tells an operator WHICH key the gateway actually used. Only the
+            // key names are logged — never the values, which are cardholder data.
+            log.warn(
+                "Transaction carries no readable amount (keys={}); reconciliation cannot run",
+                txn.keys,
+            )
         }
+        return parsed
     }
 
     // ---- HTTP + JSON helpers -------------------------------------------------

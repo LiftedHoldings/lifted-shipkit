@@ -493,10 +493,94 @@ class LiftedPaymentsClientHttpTest {
         assertTrue(sent.contains(""""domain":"https://shop.example""""), sent)
     }
 
+    /**
+     * The VERIFIED live mint reply keys the JWT as snake_case `access_token`.
+     * Reading only `accessToken`/`token` (as this once did) throws "did not return
+     * a Hosted Fields token" against the real dashboard on the very first mint,
+     * while a camelCase mock keeps the suite green — so pin the live key itself.
+     */
+    @Test
+    fun `hostedFieldsToken reads the live snake_case access_token key`() {
+        val body =
+            """{"access_token":"hf_live_jwt","issued_at":1750000000,""" +
+                """"expiration":30,"expires_at":"2026-08-12 18:30:00"}"""
+        val token =
+            LiftedPaymentsClient(config, http(200, body)).hostedFieldsToken(
+                "https://shop.example",
+                30,
+            )
+
+        assertEquals("hf_live_jwt", token.accessToken)
+        assertEquals(30, token.expiration)
+        assertEquals("2026-08-12 18:30:00", token.expiresAt)
+    }
+
+    @Test
+    fun `hostedFieldsToken clamps an over-long lifetime to the gateway maximum`() {
+        val slot = slot<Request>()
+        val http = capturing(200, """{"access_token":"hf_live_jwt"}""", slot)
+        val token = LiftedPaymentsClient(config, http).hostedFieldsToken("https://shop.example", 90)
+
+        assertEquals(30, token.expiration)
+        assertTrue(bodyOf(slot.captured).contains(""""expiration":30"""), bodyOf(slot.captured))
+    }
+
     @Test
     fun `hostedFieldsToken rejects a non-https domain`() {
         val client = LiftedPaymentsClient(config, http(200, "{}"))
         assertThrows(IOException::class.java) { client.hostedFieldsToken("http://shop.example") }
+    }
+
+    /**
+     * A developer running the real gateway flow locally has no https origin, and
+     * the SDK compares the token's domain claim to `window.location.origin`
+     * byte-for-byte — so a loopback origin must mint, or local development can
+     * never exercise this path at all. Everything else stays https-only.
+     */
+    @Test
+    fun `hostedFieldsToken accepts a loopback http origin for local development`() {
+        val slot = slot<Request>()
+        val http = capturing(200, """{"access_token":"hf_local"}""", slot)
+        val token =
+            LiftedPaymentsClient(config, http).hostedFieldsToken("http://127.0.0.1:8765")
+
+        assertEquals("hf_local", token.accessToken)
+        assertTrue(
+            bodyOf(slot.captured).contains(""""domain":"http://127.0.0.1:8765""""),
+            bodyOf(slot.captured),
+        )
+    }
+
+    /** An IPv6 loopback origin is still loopback — bracket-stripping must not hide that. */
+    @Test
+    fun `hostedFieldsToken accepts an IPv6 loopback origin`() {
+        val slot = slot<Request>()
+        val http = capturing(200, """{"access_token":"hf_local6"}""", slot)
+        val token = LiftedPaymentsClient(config, http).hostedFieldsToken("http://[::1]:8765")
+
+        assertEquals("hf_local6", token.accessToken)
+        assertTrue(bodyOf(slot.captured).contains("""[::1]:8765"""), bodyOf(slot.captured))
+    }
+
+    /** The SDK's `domain` claim must be a real origin — never a plaintext lookalike host. */
+    @Test
+    fun `hostedFieldsToken refuses a plaintext host that merely looks like loopback`() {
+        val transport = http(200, "{}")
+        val client = LiftedPaymentsClient(config, transport)
+        assertThrows(IOException::class.java) {
+            client.hostedFieldsToken("http://localhost.attacker.example")
+        }
+        // The guard is local: not one request left the process for that origin.
+        verify(exactly = 0) { transport.newCall(any()) }
+    }
+
+    @Test
+    fun `hostedFieldsScriptUrl resolves on the dashboard host`() {
+        val client = LiftedPaymentsClient(config, http(200, "{}"))
+        assertEquals(
+            "https://liftedpaymentsdashboard.com/js/HostedFields.js",
+            client.hostedFieldsScriptUrl,
+        )
     }
 
     // ---- Frictionless + card-on-file (account-gated; SPEC_R3 §5) -------------

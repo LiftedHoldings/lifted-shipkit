@@ -164,6 +164,9 @@ private fun registerRoutes(
 
     // Payments — Lifted Payments 3-D Secure
     app.post("/api/payment/session") { h.paymentSession(it) }
+    // Opt-in Hosted Fields card entry (in-page fields + forced 3-D Secure). The
+    // hosted-form rail above is unchanged and remains the default.
+    app.post("/api/payment/hosted-fields/session") { h.hostedFieldsSession(it) }
     app.get("/api/payment/return/{sessionId}") { h.paymentReturn(it) }
     app.get("/api/payment/status/{sessionId}") { h.paymentStatus(it) }
     app.post("/api/payment/purchase-label/{sessionId}") { h.purchaseLabelForSessionEndpoint(it) }
