@@ -77,8 +77,8 @@ Open `.env` and fill in your keys. The essentials — these are the exact names 
 | `SHIPKIT_BASE_URL` | Public base URL of this deployment — used for 3-D Secure return URLs and absolute links (default `http://localhost:8080`) |
 | `SHIPKIT_CORS_ORIGINS` | Comma-separated allowed origins for the widget (`*` in dev) |
 | `EASYPOST_API_KEY` | Your EasyPost API key (shipping features return `503` until set) |
-| `LIFTED_PAYMENTS_API_BASE` | Gateway host for payment processing (default `https://gateway.maverickpayments.com`) |
-| `LIFTED_PAYMENTS_DASHBOARD_BASE` | Dashboard host for hosted-fields tokens / vault (default `https://dashboard.maverickpayments.com`) |
+| `LIFTED_PAYMENTS_API_BASE` | Gateway host for payment processing (default `https://gateway.liftedpaymentsdashboard.com`) |
+| `LIFTED_PAYMENTS_DASHBOARD_BASE` | Dashboard host for hosted-fields tokens / vault (default `https://liftedpaymentsdashboard.com`) |
 | `LIFTED_PAYMENTS_BEARER` | Bearer token issued with your merchant account (payments return `503` until set) |
 | `LIFTED_PAYMENTS_TERMINAL_ID` | Terminal id — sent on every money call |
 | `LIFTED_PAYMENTS_DBA_ID` | DBA id from your merchant account |

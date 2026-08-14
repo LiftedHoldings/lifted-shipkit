@@ -72,7 +72,7 @@ class LiftedPaymentsClientHttpTest {
                     .code(200)
                     .message("ok")
                     .body(
-                        """{"url":"https://dashboard.maverickpayments.com/pay/abc","code":"<script></script>"}"""
+                        """{"url":"https://liftedpaymentsdashboard.com/pay/abc","code":"<script></script>"}"""
                             .toResponseBody("application/json".toMediaType()),
                     ).build()
             call
@@ -86,12 +86,12 @@ class LiftedPaymentsClientHttpTest {
                 returnUrl = "https://shop.example/api/payment/return/s1",
             )
 
-        assertEquals("https://dashboard.maverickpayments.com/pay/abc", result.url)
+        assertEquals("https://liftedpaymentsdashboard.com/pay/abc", result.url)
         // Hosted assets live on the DASHBOARD host, never the gateway host.
         assertTrue(
             reqSlot.captured.url
                 .toString()
-                .startsWith("https://dashboard.maverickpayments.com"),
+                .startsWith("https://liftedpaymentsdashboard.com"),
         )
         assertEquals("Bearer test-bearer", reqSlot.captured.header("Authorization"))
     }
@@ -127,7 +127,7 @@ class LiftedPaymentsClientHttpTest {
         // The lookup route is GET {gateway}/payments?filter[externalId]=... with
         // the brackets and value URL-encoded, on the GATEWAY host with Bearer auth.
         assertEquals(
-            "https://gateway.maverickpayments.com/payments?filter%5BexternalId%5D=shipkit-1",
+            "https://gateway.liftedpaymentsdashboard.com/payments?filter%5BexternalId%5D=shipkit-1",
             reqSlot.captured.url
                 .toString(),
         )
@@ -277,7 +277,7 @@ class LiftedPaymentsClientHttpTest {
 
         val url = slot.captured.url.toString()
         assertTrue(
-            url == "https://gateway.maverickpayments.com/payment/sale",
+            url == "https://gateway.liftedpaymentsdashboard.com/payment/sale",
             "posts to /payment/sale, got $url",
         )
         assertEquals("Bearer test-bearer", slot.captured.header("Authorization"))
@@ -379,7 +379,7 @@ class LiftedPaymentsClientHttpTest {
 
         assertTrue(result.approved, "captured status approves")
         assertEquals(
-            "https://gateway.maverickpayments.com/payment/txn_9/capture",
+            "https://gateway.liftedpaymentsdashboard.com/payment/txn_9/capture",
             slot.captured.url.toString(),
         )
         val sent = bodyOf(slot.captured)
@@ -453,7 +453,7 @@ class LiftedPaymentsClientHttpTest {
 
         assertTrue(result.approved, "success status approves")
         assertEquals(
-            "https://gateway.maverickpayments.com/payment/txn_9/refund",
+            "https://gateway.liftedpaymentsdashboard.com/payment/txn_9/refund",
             slot.captured.url.toString(),
         )
         assertTrue(bodyOf(slot.captured).contains(""""amount":"2.50""""))
@@ -484,7 +484,7 @@ class LiftedPaymentsClientHttpTest {
 
         assertEquals("hf_abc", token.accessToken)
         assertEquals(
-            "https://dashboard.maverickpayments.com/api/hosted-fields/token",
+            "https://liftedpaymentsdashboard.com/api/hosted-fields/token",
             slot.captured.url.toString(),
         )
         val sent = bodyOf(slot.captured)
@@ -600,7 +600,7 @@ class LiftedPaymentsClientHttpTest {
         assertEquals("approved", result.status)
         assertTrue(result.approved, "no shift required when 3DS is off")
         assertEquals(
-            "https://gateway.maverickpayments.com/payment/sale",
+            "https://gateway.liftedpaymentsdashboard.com/payment/sale",
             slot.captured.url.toString(),
         )
         val sent = bodyOf(slot.captured)
@@ -712,11 +712,11 @@ class LiftedPaymentsClientHttpTest {
         // Vault ops are DASHBOARD-host; the card-add carries the Hosted Fields token.
         assertTrue(
             urls.all {
-                it.startsWith("https://dashboard.maverickpayments.com/api/customer-vault")
+                it.startsWith("https://liftedpaymentsdashboard.com/api/customer-vault")
             },
             "$urls",
         )
-        assertEquals("https://dashboard.maverickpayments.com/api/customer-vault", urls[0])
+        assertEquals("https://liftedpaymentsdashboard.com/api/customer-vault", urls[0])
         assertTrue(urls[1].endsWith("/customer-vault/cust_1/billing-information"), urls[1])
         assertTrue(urls[2].endsWith("/customer-vault/cust_1/card"), urls[2])
         assertTrue(
@@ -857,11 +857,11 @@ class LiftedPaymentsClientHttpTest {
 
         assertTrue(result.approved)
         assertEquals(
-            "https://dashboard.maverickpayments.com/api/customer-vault/cust_1/card/card_1",
+            "https://liftedpaymentsdashboard.com/api/customer-vault/cust_1/card/card_1",
             urls[0],
             "resolves the vault card token on the dashboard host first",
         )
-        assertEquals("https://gateway.maverickpayments.com/payment/sale", urls[1])
+        assertEquals("https://gateway.liftedpaymentsdashboard.com/payment/sale", urls[1])
         // The resolved vault token is what is charged, 3ds OFF.
         assertTrue(bodies[1].contains(""""card":{"token":"vtok_resolved"}"""), bodies[1])
         assertTrue(bodies[1].contains(""""3ds":false"""), bodies[1])

@@ -713,7 +713,7 @@ class ApiIntegrationTest {
         val amountSlot = slot<BigDecimal>()
         every { payments.createHostedPayment(capture(amountSlot), any(), any()) } returns
             HostedPaymentResult(
-                url = "https://dashboard.maverickpayments.com/pay/x",
+                url = "https://liftedpaymentsdashboard.com/pay/x",
                 code = "",
                 amount = BigDecimal("9.22"),
             )
