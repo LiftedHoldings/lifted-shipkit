@@ -15,9 +15,17 @@
 
   <!--
     The Hosted Fields SDK stub MUST be defined BEFORE the widget script: the widget
-    resolves `window.HostedFields` when the session response arrives, and the real
-    SDK can never load here (this suite runs over file:// with no network, and
-    contacting the gateway from a test is forbidden outright).
+    resolves the SDK when the session response arrives, and the real SDK can never
+    load here (this suite runs over file:// with no network, and contacting the
+    gateway from a test is forbidden outright).
+
+    IT IS BOUND THE WAY THE REAL ASSET BINDS ITSELF, and that detail is the whole
+    point of this fixture. The gateway ships a bare `class HostedFields { … }` with
+    no assignment and no export, so the name lives in the global LEXICAL scope: it
+    resolves as an identifier and is NEVER a property of `window`. Stubbing it as
+    `window.HostedFields = {…}` made this suite pass while production silently
+    dropped every buyer onto the hosted form, which cannot complete 3-D Secure.
+    Do not "simplify" this back into a window assignment.
 
     The stub speaks the SDK's real surface: HostedFields.create({token, amount,
     externalId, fields, shipping, styles}) mounting into the five caller-supplied
@@ -41,8 +49,9 @@
     // re-minted a payment session on top of an in-flight one.
     window.__hfCreateReturnsUndefined = false;
 
-    window.HostedFields = {
-      create: function (cfg) {
+    // Lexical binding, exactly like the shipped asset — NOT window.HostedFields.
+    class HostedFields {}
+    HostedFields.create = function (cfg) {
         window.__hf.created = {
           token: cfg.token,
           amount: cfg.amount,
@@ -86,7 +95,6 @@
         setTimeout(function () { hfEmit('hostedFields.ready', {}); }, 0);
         if (window.__hfCreateReturnsUndefined) return undefined;
         return { destroy: function () { window.__hf.destroyed = true; } };
-      }
     };
 
     // Let a test dispatch an SDK error, or the browser's own CSP violation report

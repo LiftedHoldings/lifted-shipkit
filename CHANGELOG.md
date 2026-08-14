@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **In-page card fields never started in production** (2026-08-14) — the widget
+  resolved the gateway SDK as `window.HostedFields`, but the shipped asset ends
+  in a bare `class HostedFields { … }` with no assignment and no export. A
+  top-level `class` binds in the global *lexical* scope: it resolves as an
+  identifier and is never a property of `window` (only `var` and function
+  declarations land there). The lookup therefore always yielded `undefined`, the
+  rail reported "Secure card fields are unavailable", and every buyer was
+  silently dropped onto the hosted form — which cannot complete 3-D Secure, so
+  the fallback defeated the entire point of the feature. The SDK is now resolved
+  by identifier with `window` kept as a fallback.
+
+  The e2e suite passed throughout because its stub assigned
+  `window.HostedFields`, a shape the real SDK never takes — the test was
+  validating a fiction. The fixture now binds the stub as a top-level `class`,
+  exactly as the gateway's asset does, and three tests fail without this fix.
+
 ### Added
 
 - **In-page card fields with forced 3-D Secure are now the DEFAULT** (2026-08-13) — the

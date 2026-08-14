@@ -281,8 +281,14 @@ test.describe('ShipKit widget — Hosted Fields card entry', () => {
     await page.goto(HARNESS_URL);
     // Stand in for a host page whose CSP blocks the gateway script host: the
     // <script src> load fails, exactly as `script-src 'self'` makes it fail.
+    //
+    // The stub binds as a top-level `class` (like the real asset), so it lives in
+    // the global lexical scope and `delete window.HostedFields` cannot remove it —
+    // that is precisely the binding this suite now exists to model. Disabling
+    // `create` is what makes the widget treat the SDK as unresolved, so it really
+    // does attempt the <script src>, which then fails here (file://, no network).
     await page.evaluate(() => {
-      delete window.HostedFields;
+      HostedFields.create = undefined;
       window.__initWidget({ cardEntry: 'hosted-fields' });
     });
     await fillAddressAndContinue(page);
