@@ -578,7 +578,7 @@ class LiftedPaymentsClientHttpTest {
     fun `hostedFieldsScriptUrl resolves on the dashboard host`() {
         val client = LiftedPaymentsClient(config, http(200, "{}"))
         assertEquals(
-            "https://dashboard.maverickpayments.com/js/HostedFields.js",
+            "https://liftedpaymentsdashboard.com/js/HostedFields.js",
             client.hostedFieldsScriptUrl,
         )
     }

@@ -155,7 +155,7 @@
         codes:[["200","ok"],["400","err"],["401","err"],["502","err"],["503","err"]] },
       { m:"POST", p:"/api/payment/hosted-fields/session", auth:true, d:"Opt-in in-page card entry: mints a short-lived, ORIGIN-BOUND Hosted Fields token with forced 3-D Secure. Same server-computed amount and same session as /payment/session, so status + purchase-label work unchanged. An Origin header is REQUIRED and is what the token is bound to — 400 without it, 403 outside SHIPKIT_CORS_ORIGINS.",
         req:'{ "shipment_id":"shp_1a2b3c", "rate_id":"rate_aaa" }',
-        res:'{ "session_id":"sess_9f8e7d",\n  "access_token":"eyJhbGciOi…",\n  "script_url":"https://dashboard.maverickpayments.com/js/HostedFields.js",\n  "external_id":"shipkit-1750000000000-sess_9f8e7d",\n  "domain":"https://shop.example.com",\n  "amount":"9.48", "subtotal":"9.48", "currency":"USD", "expires_at":"2026-07-12T18:05:00Z" }',
+        res:'{ "session_id":"sess_9f8e7d",\n  "access_token":"eyJhbGciOi…",\n  "script_url":"https://liftedpaymentsdashboard.com/js/HostedFields.js",\n  "external_id":"shipkit-1750000000000-sess_9f8e7d",\n  "domain":"https://shop.example.com",\n  "amount":"9.48", "subtotal":"9.48", "currency":"USD", "expires_at":"2026-07-12T18:05:00Z" }',
         codes:[["200","ok"],["400","err"],["401","err"],["403","err"],["502","err"],["503","err"]] },
       { m:"GET", p:"/api/payment/status/{session_id}", auth:true, d:"Server-verified payment / 3-D Secure status. Buy only when status==approved AND three_ds.liability_shift==true.",
         res:'{ "status":"approved",\n  "three_ds":{ "eci":"05", "cavv":"AAABB…", "liability_shift":true } }',

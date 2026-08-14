@@ -405,7 +405,7 @@ Origin: https://shop.example.com
 {
   "session_id": "sess_9f8e7d",
   "access_token": "eyJhbGciOi…",
-  "script_url": "https://dashboard.maverickpayments.com/js/HostedFields.js",
+  "script_url": "https://liftedpaymentsdashboard.com/js/HostedFields.js",
   "external_id": "shipkit-1750000000000-sess_9f8e7d",
   "domain": "https://shop.example.com",
   "amount": "9.48",
