@@ -88,8 +88,8 @@ routes speak, so you can reason about it.
 
 **Hosts and auth.** Two bases, never interchanged:
 
-- **Gateway (processing):** `https://gateway.maverickpayments.com`, or
-  `https://sandbox-gateway.maverickpayments.com` for sandbox. This is where charges are made
+- **Gateway (processing):** `https://gateway.liftedpaymentsdashboard.com`, or
+  `https://sandbox-gateway.liftedpaymentsdashboard.com` for sandbox. This is where charges are made
   and transactions are verified.
 - **Dashboard (hosted assets / vault):** the hosted 3-D Secure form and the card vault.
 
