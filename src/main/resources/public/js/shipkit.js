@@ -903,11 +903,38 @@
 
   // Load the SDK only if the page does not already have it. A merchant may
   // include it themselves, and two widgets on one page must not inject it twice.
-  function ensureHostedFieldsSdk(src) {
+  /**
+   * Resolve the gateway's Hosted Fields SDK, however it chose to expose itself.
+   *
+   * The shipped asset ends in a bare `class HostedFields { … }` declaration with
+   * no assignment and no export. A top-level `class` in a classic script binds
+   * in the global LEXICAL environment, so it is reachable as an identifier but
+   * is NEVER a property of `window` — only `var` and function declarations land
+   * there. Looking it up as `window.HostedFields` therefore always yields
+   * undefined, which silently dropped every buyer onto the hosted form (which
+   * cannot complete 3-D Secure) instead of the in-page fields.
+   *
+   * The identifier is checked first and `window` kept as a fallback, so this
+   * keeps working if they later add an explicit global or a bundler wraps it.
+   * `typeof` on an undeclared name is safe, but a class in its temporal dead
+   * zone can still throw, hence the guard.
+   */
+  function resolveHostedFieldsSdk() {
+    try {
+      if (typeof HostedFields !== 'undefined' && HostedFields &&
+        typeof HostedFields.create === 'function') {
+        return HostedFields;
+      }
+    } catch (e) { /* TDZ or blocked global — fall through */ }
     if (typeof window !== 'undefined' && window.HostedFields &&
       typeof window.HostedFields.create === 'function') {
-      return Promise.resolve();
+      return window.HostedFields;
     }
+    return null;
+  }
+
+  function ensureHostedFieldsSdk(src) {
+    if (resolveHostedFieldsSdk()) return Promise.resolve();
     return loadScript(src);
   }
 
@@ -1029,8 +1056,8 @@
 
     ensureHostedFieldsSdk(hf.scriptUrl).then(function () {
       if (self._cancelled || self.destroyed) return;
-      var sdk = typeof window !== 'undefined' ? window.HostedFields : null;
-      if (!sdk || typeof sdk.create !== 'function') {
+      var sdk = resolveHostedFieldsSdk();
+      if (!sdk) {
         throw ShipKitError('Secure card fields are unavailable.', 'payment', res);
       }
       // The SDK refuses a token whose `domain` claim is not byte-identical to
