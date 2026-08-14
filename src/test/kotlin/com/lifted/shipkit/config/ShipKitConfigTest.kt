@@ -129,11 +129,11 @@ class ShipKitConfigTest {
             )
         assertEquals(PaymentsEnvironment.SANDBOX, config.payments?.environment)
         assertEquals(
-            "https://sandbox-gateway.maverickpayments.com",
+            "https://sandbox-gateway.liftedpaymentsdashboard.com",
             config.payments?.gatewayBaseUrl,
         )
         assertEquals(
-            "https://sandbox-dashboard.maverickpayments.com",
+            "https://sandbox.liftedpaymentsdashboard.com",
             config.payments?.dashboardBaseUrl,
         )
         assertEquals(CardEntryMode.HOSTED_FORM, config.payments?.cardEntryMode)
@@ -156,7 +156,7 @@ class ShipKitConfigTest {
         assertEquals("https://gw.internal.test", config.payments?.gatewayBaseUrl)
         // Dashboard still derives from the sandbox env when not overridden.
         assertEquals(
-            "https://sandbox-dashboard.maverickpayments.com",
+            "https://sandbox.liftedpaymentsdashboard.com",
             config.payments?.dashboardBaseUrl,
         )
     }
@@ -187,8 +187,8 @@ class ShipKitConfigTest {
         assertTrue(full.paymentsEnabled)
         assertEquals(42, full.payments?.terminalId)
         assertEquals(7, full.payments?.dbaId)
-        assertEquals("https://gateway.maverickpayments.com", full.payments?.gatewayBaseUrl)
-        assertEquals("https://dashboard.maverickpayments.com", full.payments?.dashboardBaseUrl)
+        assertEquals("https://gateway.liftedpaymentsdashboard.com", full.payments?.gatewayBaseUrl)
+        assertEquals("https://liftedpaymentsdashboard.com", full.payments?.dashboardBaseUrl)
     }
 
     @Test

@@ -278,7 +278,7 @@ label.
 ```json
 {
   "session_id": "sess_...",
-  "form_url": "https://dashboard.maverickpayments.com/hosted-fields/sess_...",
+  "form_url": "https://liftedpaymentsdashboard.com/hosted-fields/sess_...",
   "amount": "8.42",
   "currency": "USD",
   "expires_at": "2026-07-12T18:05:00Z"

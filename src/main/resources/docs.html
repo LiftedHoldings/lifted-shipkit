@@ -151,7 +151,7 @@
     { name: "Payment · 3-D Secure", items: [
       { m:"POST", p:"/api/payment/session", auth:true, d:"Open a 3-D Secure payment session. Amount is server-computed (rate + markup); form_url is the canonical hosted-form key.",
         req:'{ "shipment_id":"shp_1a2b3c", "rate_id":"rate_aaa" }',
-        res:'{ "session_id":"sess_9f8e7d",\n  "form_url":"https://dashboard.maverickpayments.com/hosted-fields/sess_9f8e7d",\n  "amount":"9.48", "currency":"USD", "expires_at":"2026-07-12T18:05:00Z" }',
+        res:'{ "session_id":"sess_9f8e7d",\n  "form_url":"https://liftedpaymentsdashboard.com/hosted-fields/sess_9f8e7d",\n  "amount":"9.48", "currency":"USD", "expires_at":"2026-07-12T18:05:00Z" }',
         codes:[["200","ok"],["400","err"],["401","err"],["502","err"],["503","err"]] },
       { m:"GET", p:"/api/payment/status/{session_id}", auth:true, d:"Server-verified payment / 3-D Secure status. Buy only when status==approved AND three_ds.liability_shift==true.",
         res:'{ "status":"approved",\n  "three_ds":{ "eci":"05", "cavv":"AAABB…", "liability_shift":true } }',

@@ -253,7 +253,7 @@ paths:
               schema: { $ref: "#/components/schemas/PaymentSessionResponse" }
               example:
                 session_id: "sess_9f8e7d"
-                form_url: "https://dashboard.maverickpayments.com/hosted-fields/sess_9f8e7d"
+                form_url: "https://liftedpaymentsdashboard.com/hosted-fields/sess_9f8e7d"
                 amount: "9.48"
                 subtotal: "9.48"
                 surcharge: { enabled: false, amount: "0.00", percentage: "3.75", fixed_cents: 15 }

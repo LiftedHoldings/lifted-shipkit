@@ -114,10 +114,21 @@ data class LiftedPaymentsConfig(
     val hostedFormPath: String = DEFAULT_HOSTED_FORM_PATH,
 ) {
     companion object {
-        const val DEFAULT_GATEWAY_BASE_URL = "https://gateway.maverickpayments.com"
-        const val DEFAULT_DASHBOARD_BASE_URL = "https://dashboard.maverickpayments.com"
-        const val SANDBOX_GATEWAY_BASE_URL = "https://sandbox-gateway.maverickpayments.com"
-        const val SANDBOX_DASHBOARD_BASE_URL = "https://sandbox-dashboard.maverickpayments.com"
+        // Lifted Payments' own hosts. These are the endpoints the Lifted Payments
+        // developer documentation specifies, and the ones a buyer should ever see:
+        // the hosted-fields iframes and any hosted form are served from whichever
+        // host minted the token, so pointing at the white-labeled hosts is what
+        // keeps a merchant's checkout on Lifted Payments branding end to end.
+        //
+        // Verified 2026-08-14 against live terminal 863129 and sandbox terminal
+        // 765: the dashboard hosts mint hosted-fields tokens and hosted forms, and
+        // the gateway hosts return identical `/payments` records to the older
+        // hosts, for the same merchant credentials. A token minted here carries
+        // `iss`/`iframeSrc` on the same host, so the browser contacts nothing else.
+        const val DEFAULT_GATEWAY_BASE_URL = "https://gateway.liftedpaymentsdashboard.com"
+        const val DEFAULT_DASHBOARD_BASE_URL = "https://liftedpaymentsdashboard.com"
+        const val SANDBOX_GATEWAY_BASE_URL = "https://sandbox-gateway.liftedpaymentsdashboard.com"
+        const val SANDBOX_DASHBOARD_BASE_URL = "https://sandbox.liftedpaymentsdashboard.com"
 
         // Verified default hosted-form creation path per the gateway contract;
         // overridable via LiftedPaymentsConfig.hostedFormPath.
